@@ -17,13 +17,17 @@ model-status.json
 # ============================================================
 # 构建产物
 # ============================================================
-# 编译出的 Go 内核可执行文件
-buddy-core
-*.app/
-build/
+# 编译出的 Go 内核可执行文件。
+# 必须锚定到仓库根：core/cmd/buddy-core/ 是【源码目录】，不能被误伤。
+/buddy-core
+/core/buddy-core
+
+# 产物目录（同样锚定，避免误伤名为 build 的源码目录）
+/build/
+/dist/
+/macos/.build/
 .build/
 toolchain-cache/
-dist/
 
 # Go / Swift 缓存
 go-cache/
