@@ -5,29 +5,44 @@ set -euo pipefail
 # BuddyGateway 一键构建
 #
 # 设计原则：源码与产物严格分离。
-#   - 最终 .app 写入 OUT_DIR（默认项目内 dist/）
+#   - 最终 .app 写入 OUT_DIR（默认是【运行目录】，见下方说明）
 #   - 所有中间产物（Go/Swift 缓存、临时 .app）写入 BUILD_DIR
-#   - 两者只允许落在 dist/ 内，绝不允许混进源码目录（core/、macos/、scripts/）
-#     脚本会强制校验，防止产物污染源码
+#   - 产物绝不允许混进源码目录（core/、macos/、scripts/），脚本会强制校验
+#
+# 关于 .app 的输出位置
+#   App 启动时会自动把【自己同级目录】下的 BuddyGatewayData/ 当作数据目录。
+#   所以 .app 必须和 BuddyGatewayData/ 放在一起 —— 放在运行目录，而不是源码树里。
 #
 # 用法：
-#   scripts/build-app.sh
-#   BUDDY_APP_OUT=/some/dir   scripts/build-app.sh     # 指定 .app 输出目录
-#   BUDDY_BUILD_DIR=/some/dir scripts/build-app.sh     # 指定中间产物目录
+#   scripts/build-app.sh                          # 输出到默认运行目录
+#   BUDDY_APP_OUT=/some/dir   scripts/build-app.sh  # 指定 .app 输出目录
+#   BUDDY_BUILD_DIR=/some/dir scripts/build-app.sh  # 指定中间产物目录
 # =============================================================================
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="BuddyGateway"
 
-# .app 的输出目录：默认放在【项目内】的 dist/，与本文件夹其他项目一致，
-# 可用 BUDDY_APP_OUT 覆盖（例如输出到桌面）。
-OUT_DIR="${BUDDY_APP_OUT:-${ROOT}/dist}"
-# 所有中间产物目录：默认放在输出目录下的 BuddyGateway.build。
-BUILD_DIR="${BUDDY_BUILD_DIR:-${OUT_DIR}/${APP_NAME}.build}"
+# 默认运行目录：源码在 <工作>/自编程序/BuddyGateway，数据目录在 <工作>/opencode/。
+# 依次探测常见相对位置（../../opencode、../opencode），取第一个存在的；
+# 都不存在则回退到项目内 dist/，保证在别的机器上克隆后也能构建。
+DEFAULT_RUN_DIR=""
+for CANDIDATE in "$(cd "${ROOT}/../.." && pwd)/opencode" "$(cd "${ROOT}/.." && pwd)/opencode"; do
+  if [[ -d "${CANDIDATE}" ]]; then
+    DEFAULT_RUN_DIR="${CANDIDATE}"
+    break
+  fi
+done
+if [[ -n "${DEFAULT_RUN_DIR}" ]]; then
+  OUT_DIR="${BUDDY_APP_OUT:-${DEFAULT_RUN_DIR}}"
+else
+  OUT_DIR="${BUDDY_APP_OUT:-${ROOT}/dist}"
+fi
+# 所有中间产物目录：始终留在项目内 dist/ 下，不污染运行目录。
+BUILD_DIR="${BUDDY_BUILD_DIR:-${ROOT}/dist/${APP_NAME}.build}"
 
 # -----------------------------------------------------------------------------
-# 强校验：产物只能落在 dist/（或源码树之外），绝不能混进源码目录。
-# dist/ 已在 .gitignore 中忽略，因此不会污染仓库。
+# 强校验：产物绝不能混进源码目录（core/、macos/、scripts/、项目根）。
+# 中间产物只允许在 dist/ 下；.app 允许在 dist/ 或源码树之外。
 # -----------------------------------------------------------------------------
 ALLOWED_DIST="${ROOT}/dist"
 for D in "${OUT_DIR}" "${BUILD_DIR}"; do

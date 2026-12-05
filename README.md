@@ -41,15 +41,27 @@ cd BuddyGateway
 scripts/build-app.sh
 ```
 
-产物输出到**项目内 `dist/`**（与本文件夹其他项目一致）：
+构建脚本会自动把 `.app` 输出到**数据目录所在的运行目录**，默认探测顺序：
+
+1. `<工作目录>/opencode/`（数据目录 `BuddyGatewayData/` 所在处）
+2. 找不到则回退到项目内 `dist/`
+
+中间产物始终放在项目内 `dist/BuddyGateway.build/`（已从 git 忽略），不会弄脏运行目录。
 
 ```
-BuddyGateway/
-├── core/  macos/  scripts/     # 源码
-└── dist/                        # 产物（已在 .gitignore 忽略）
-    ├── BuddyGateway.app
-    └── BuddyGateway.build/      # 中间产物，可随时删除
+工作/
+├── opencode/                   ← .app 输出到这里
+│   ├── BuddyGateway.app
+│   └── BuddyGatewayData/       # 账号、配置、探测结果
+└── 自编程序/BuddyGateway/       ← 源码
+    ├── core/  macos/  scripts/
+    ├── dist/BuddyGateway.build/  # 中间产物，可随时删
+    └── README.md  LICENSE
 ```
+
+> **为什么 App 必须和数据目录放在一起**：App 启动时会把「自己同级目录」下的
+> `BuddyGatewayData/` 当作数据目录。这样双击 App 就能自动找到你的账号，
+> 不需要设任何环境变量。
 
 可自定义输出位置：
 
@@ -58,11 +70,7 @@ BUDDY_APP_OUT=/path/to/out   scripts/build-app.sh   # .app 输出目录
 BUDDY_BUILD_DIR=/path/to/tmp scripts/build-app.sh   # 中间产物目录
 ```
 
-> 脚本会**强制校验**：产物只能落在 `dist/` 或源码树之外，
-> 若指向 `core/`、`macos/` 等源码目录会直接报错退出 —— 源码与程序互不混放。
-> 源码目录里永远只有源码：没有 `build/`、没有 `.build/`、没有 `buddy-core`。
-
-首次构建会创建 `dist/`；之后重复构建会原子替换旧的 `.app`。
+> 脚本会**强制校验**：产物绝不能混进 `core/`、`macos/` 等源码目录，否则直接报错退出。
 
 ---
 
