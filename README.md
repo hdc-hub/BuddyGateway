@@ -41,11 +41,14 @@ cd BuddyGateway
 scripts/build-app.sh
 ```
 
-产物默认输出到**源码树的上一级 `dist/`**：
+产物输出到**项目内 `dist/`**（与本文件夹其他项目一致）：
 
 ```
-<上层目录>/dist/BuddyGateway.app
-<上层目录>/dist/BuddyGateway.build/      # 中间产物（可随时删除）
+BuddyGateway/
+├── core/  macos/  scripts/     # 源码
+└── dist/                        # 产物（已在 .gitignore 忽略）
+    ├── BuddyGateway.app
+    └── BuddyGateway.build/      # 中间产物，可随时删除
 ```
 
 可自定义输出位置：
@@ -55,8 +58,9 @@ BUDDY_APP_OUT=/path/to/out   scripts/build-app.sh   # .app 输出目录
 BUDDY_BUILD_DIR=/path/to/tmp scripts/build-app.sh   # 中间产物目录
 ```
 
-> 脚本会**强制校验**输出目录不在源码树内 —— 源码与产物互不混放。
-> 源码树内永远只有源码：没有 `build/`、没有 `.build/`、没有 `buddy-core`。
+> 脚本会**强制校验**：产物只能落在 `dist/` 或源码树之外，
+> 若指向 `core/`、`macos/` 等源码目录会直接报错退出 —— 源码与程序互不混放。
+> 源码目录里永远只有源码：没有 `build/`、没有 `.build/`、没有 `buddy-core`。
 
 首次构建会创建 `dist/`；之后重复构建会原子替换旧的 `.app`。
 

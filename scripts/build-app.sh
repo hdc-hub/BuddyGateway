@@ -4,10 +4,11 @@ set -euo pipefail
 # =============================================================================
 # BuddyGateway 一键构建
 #
-# 设计原则：源码树永远保持纯净。
+# 设计原则：源码与产物严格分离。
+#   - 最终 .app 写入 OUT_DIR（默认项目内 dist/）
 #   - 所有中间产物（Go/Swift 缓存、临时 .app）写入 BUILD_DIR
-#   - 最终 .app 写入 OUT_DIR
-#   - 两者都必须位于源码树 ROOT 之外，脚本会强制校验
+#   - 两者只允许落在 dist/ 内，绝不允许混进源码目录（core/、macos/、scripts/）
+#     脚本会强制校验，防止产物污染源码
 #
 # 用法：
 #   scripts/build-app.sh
@@ -18,26 +19,27 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="BuddyGateway"
 
-# .app 的输出目录：默认放在源码树的上一级 dist/，可用 BUDDY_APP_OUT 覆盖。
-OUT_DIR="${BUDDY_APP_OUT:-$(cd "${ROOT}/.." && pwd)/dist}"
+# .app 的输出目录：默认放在【项目内】的 dist/，与本文件夹其他项目一致，
+# 可用 BUDDY_APP_OUT 覆盖（例如输出到桌面）。
+OUT_DIR="${BUDDY_APP_OUT:-${ROOT}/dist}"
 # 所有中间产物目录：默认放在输出目录下的 BuddyGateway.build。
 BUILD_DIR="${BUDDY_BUILD_DIR:-${OUT_DIR}/${APP_NAME}.build}"
 
 # -----------------------------------------------------------------------------
-# 强校验：产物绝不能落在源码树内，否则源码与程序就会混放。
+# 强校验：产物只能落在 dist/（或源码树之外），绝不能混进源码目录。
+# dist/ 已在 .gitignore 中忽略，因此不会污染仓库。
 # -----------------------------------------------------------------------------
-case "${OUT_DIR}/" in
-  "${ROOT}/"*)
-    echo "ERROR: BUDDY_APP_OUT 位于源码树内（${OUT_DIR}），会污染源码。" >&2
-    echo "       请指定源码树之外的目录。" >&2
-    exit 1 ;;
-esac
-case "${BUILD_DIR}/" in
-  "${ROOT}/"*)
-    echo "ERROR: BUDDY_BUILD_DIR 位于源码树内（${BUILD_DIR}），会污染源码。" >&2
-    echo "       请指定源码树之外的目录。" >&2
-    exit 1 ;;
-esac
+ALLOWED_DIST="${ROOT}/dist"
+for D in "${OUT_DIR}" "${BUILD_DIR}"; do
+  case "${D}/" in
+    "${ALLOWED_DIST}/"*) ;;                       # 项目内 dist/：允许
+    "${ROOT}/"*)
+      echo "ERROR: 产物目录位于源码树内且不在 dist/ 下（${D}），会与源码混放。" >&2
+      echo "       请改用 dist/ 或指定源码树之外的目录。" >&2
+      exit 1 ;;
+    *) ;;                                          # 源码树之外：允许
+  esac
+done
 
 mkdir -p "${OUT_DIR}" "${BUILD_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
