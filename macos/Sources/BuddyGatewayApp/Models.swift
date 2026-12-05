@@ -1,0 +1,270 @@
+import Foundation
+
+struct GatewayConfig: Codable, Equatable {
+    var host: String
+    var port: Int
+    var workbuddyApiKey: String
+    var workbuddyAiApiKey: String
+    var requireApiKey: Bool
+    var desensitize: Bool
+    var routeOverrides: [String: String]?
+    // Legacy unified key (optional, config may omit).
+    var apiKey: String?
+}
+
+struct GatewayStatus: Codable {
+    var running: Bool
+    var address: String
+    var lastError: String?
+    var uptimeSeconds: Int64
+    var memoryMB: Double
+    var totalRequests: Int64
+    var successRequests: Int64
+    var totalPromptTokens: Int64
+    var totalOutputTokens: Int64
+    var workbuddyAccounts: Int
+    var codebuddyAccounts: Int
+    var workbuddyModels: Int
+    var codebuddyModels: Int
+    var workbuddyMedia: Int?
+    var codebuddyMedia: Int?
+    var workbuddyExcluded: Int?
+    var codebuddyExcluded: Int?
+    var mergedModels: Int
+    var config: GatewayConfig
+}
+
+struct ModelInfo: Codable, Identifiable, Hashable {
+    var id: String
+    var upstreamId: String?
+    var name: String
+    var product: String
+    var site: String
+    var credits: String?
+    var creditMultiplier: Double?
+    var free: Bool
+    var description: String?
+    var maxInputTokens: Int?
+    var maxOutputTokens: Int?
+    var supportsImages: Bool
+    var supportsTools: Bool
+    var supportsReasoning: Bool
+    var category: String?
+
+    var formattedContext: String {
+        guard let n = maxInputTokens, n > 0 else { return "-" }
+        if n >= 1_000_000 {
+            let m = Double(n) / 1_000_000.0
+            return m == floor(m) ? "\(Int(m))M" : String(format: "%.1fM", m)
+        }
+        return "\(n / 1000)K"
+    }
+
+    var formattedCredits: String {
+        if free { return "免费" }
+        if let c = credits, !c.isEmpty, c != "-" { return c }
+        return "-"
+    }
+}
+
+// ModelView = ModelInfo + availability probe state (from /admin/models/channels).
+struct ModelView: Codable, Identifiable, Hashable {
+    var id: String
+    var upstreamId: String?
+    var name: String
+    var product: String
+    var site: String
+    var credits: String?
+    var creditMultiplier: Double?
+    var free: Bool
+    var description: String?
+    var maxInputTokens: Int?
+    var maxOutputTokens: Int?
+    var supportsImages: Bool
+    var supportsTools: Bool
+    var supportsReasoning: Bool
+    var category: String?
+    var status: String          // "ok" | "unprobed" | "unavailable" | "transient"
+    var statusText: String
+    var alsoOnOther: Bool
+
+    var formattedContext: String {
+        guard let n = maxInputTokens, n > 0 else { return "-" }
+        if n >= 1_000_000 {
+            let m = Double(n) / 1_000_000.0
+            return m == floor(m) ? "\(Int(m))M" : String(format: "%.1fM", m)
+        }
+        return "\(n / 1000)K"
+    }
+    var formattedCredits: String {
+        if free { return "免费" }
+        if let c = credits, !c.isEmpty, c != "-" { return c }
+        return "-"
+    }
+    var statusColor: String {
+        switch status {
+        case "ok": return "green"
+        case "unavailable": return "red"
+        case "transient": return "orange"
+        default: return "gray"
+        }
+    }
+}
+
+struct ChannelModels: Codable {
+    var product: String
+    var chat: [ModelView]
+    var media: [ModelView]
+    var unavailable: [ModelView]
+    var chatTotal: Int
+    var mediaTotal: Int
+    var unavailableCount: Int
+    var staticExcludedCount: Int
+}
+
+struct ChannelModelsResponse: Codable {
+    var workbuddy: ChannelModels
+    var workbuddyAi: ChannelModels
+    var probeStatuses: [String: [String: ModelStatus]]?
+}
+
+struct ModelStatus: Codable {
+    var available: Bool
+    var reason: String?
+    var checkedAt: Int64?
+    var detail: String?
+}
+
+struct ProbeOutcome: Codable {
+    var accountId: String
+    var modelId: String
+    var status: String
+    var statusText: String
+    var latencyMs: Int64
+}
+
+struct ProbeResponse: Codable {
+    var ok: Bool
+    var outcomes: [ProbeOutcome]?
+    var group: ChannelModels?
+    var error: String?
+}
+
+struct CreditsSnapshot: Codable, Equatable {
+    var remaining: Double?
+    var total: Double?
+    var used: Double?
+    var unlimited: Bool?
+    var updatedAt: Int64?
+    var lastError: String?
+    var packageCount: Int?
+
+    var displayText: String {
+        if unlimited == true { return "无限" }
+        if let rem = remaining {
+            if let tot = total, tot > 0 {
+                return String(format: "%.1f / %.0f", rem, tot)
+            }
+            return String(format: "%.1f", rem)
+        }
+        if let err = lastError, !err.isEmpty { return "查询失败" }
+        return "-"
+    }
+}
+
+struct AccountInfo: Codable, Identifiable {
+    var id: String
+    var label: String
+    var product: String
+    var site: String
+    var enabled: Bool
+    var userId: String?
+    var userName: String?
+    var email: String?
+    var enterpriseId: String?
+    var domain: String?
+    var hasRefreshToken: Bool
+    var tokenExpiresAt: Int64
+    var createdAt: Int64
+    var updatedAt: Int64
+    var lastError: String?
+    var cooldownUntil: Int64?
+    var credits: CreditsSnapshot
+    var models: [ModelInfo]
+    var modelsUpdatedAt: Int64?
+    var modelsSource: String?
+
+    var siteLabel: String {
+        site == "domestic" ? "国内站" : "国际站"
+    }
+
+    var tokenExpiryText: String {
+        guard tokenExpiresAt > 0 else { return "未知" }
+        let remSec = Double(tokenExpiresAt) / 1000.0 - Date().timeIntervalSince1970
+        if remSec <= 0 { return hasRefreshToken ? "待自动刷新" : "已过期" }
+        let hours = Int(remSec / 3600)
+        if hours >= 24 { return "\(hours / 24) 天" }
+        if hours >= 1 { return "\(hours) 小时" }
+        return "\(max(1, Int(remSec / 60))) 分钟"
+    }
+}
+
+struct AccountsResponse: Codable {
+    var accounts: [AccountInfo]
+}
+
+struct OAuthStartResponse: Codable {
+    var ok: Bool
+    var sessionId: String?
+    var authUrl: String?
+    var product: String?
+    var site: String?
+    var error: String?
+}
+
+struct OAuthPollResponse: Codable {
+    var status: String
+    var message: String?
+    var account: AccountInfo?
+}
+
+struct AccountTestResponse: Codable {
+    var ok: Bool
+    var latencyMs: Int64?
+    var firstTokenMs: Int64?
+    var reply: String?
+    var error: String?
+}
+
+struct LogEntry: Codable, Identifiable {
+    var id: String
+    var timestamp: Int64
+    var protocolName: String
+    var method: String
+    var path: String
+    var model: String
+    var product: String?
+    var accountLabel: String?
+    var accountId: String?
+    var status: Int
+    var stream: Bool
+    var firstTokenMs: Int64?
+    var latencyMs: Int64
+    var promptTokens: Int?
+    var outputTokens: Int?
+    var error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, timestamp, method, path, model, product, accountLabel, accountId, status, stream, firstTokenMs, latencyMs, promptTokens, outputTokens, error
+        case protocolName = "protocol"
+    }
+}
+
+struct LogsResponse: Codable {
+    var logs: [LogEntry]
+}
+
+struct SimpleOKResponse: Codable {
+    var ok: Bool?
+    var error: String?
+}
