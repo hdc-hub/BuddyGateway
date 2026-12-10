@@ -24,17 +24,47 @@ const (
 
 	ProductWorkBuddy = "workbuddy"
 	ProductCodeBuddy = "codebuddy"
+	// ProductQwenWork is Alibaba QwenWork (千问办公). It uses a completely
+	// different upstream: Cosy signed requests, double-wrapped SSE and a device
+	// authorization flow instead of browser OAuth.
+	ProductQwenWork = "qwenwork"
 
 	SiteDomestic = "domestic"
 	SiteGlobal   = "global"
 )
 
+// AllProducts lists every channel the gateway can serve, in display order.
+var AllProducts = []string{ProductWorkBuddy, ProductCodeBuddy, ProductQwenWork}
+
 func NormalizeProduct(p string) string {
 	switch strings.ToLower(strings.TrimSpace(p)) {
 	case "workbuddy", "wb":
 		return ProductWorkBuddy
+	case "qwenwork", "qw":
+		return ProductQwenWork
 	default:
 		return ProductCodeBuddy
+	}
+}
+
+// IsKnownProduct reports whether p maps to a supported channel.
+func IsKnownProduct(p string) bool {
+	switch NormalizeProduct(p) {
+	case ProductWorkBuddy, ProductCodeBuddy, ProductQwenWork:
+		return true
+	}
+	return false
+}
+
+// ProductLabel is the human readable channel name shown in the UI.
+func ProductLabel(product string) string {
+	switch NormalizeProduct(product) {
+	case ProductWorkBuddy:
+		return "WorkBuddy"
+	case ProductQwenWork:
+		return "QwenWork"
+	default:
+		return "WorkBuddy AI"
 	}
 }
 
@@ -50,10 +80,14 @@ func NormalizeSite(s string) string {
 }
 
 func DefaultSiteForProduct(product string) string {
-	if NormalizeProduct(product) == ProductWorkBuddy {
+	switch NormalizeProduct(product) {
+	case ProductWorkBuddy, ProductQwenWork:
+		// Both the WorkBuddy and QwenWork channels are bound to the domestic
+		// service; only CodeBuddy (WorkBuddy AI) uses the international one.
 		return SiteDomestic
+	default:
+		return SiteGlobal
 	}
-	return SiteGlobal
 }
 
 func RandomHex(nBytes int) string {
@@ -83,6 +117,7 @@ type Config struct {
 	APIKey            string            `json:"apiKey,omitempty"` // legacy unified key (unused, kept for config compatibility)
 	WorkBuddyAPIKey   string            `json:"workbuddyApiKey"`
 	WorkBuddyAIAPIKey string            `json:"workbuddyAiApiKey"`
+	QwenWorkAPIKey    string            `json:"qwenworkApiKey,omitempty"`
 	RequireAPIKey     bool              `json:"requireApiKey"`
 	Desensitize       bool              `json:"desensitize"`
 	RouteOverrides    map[string]string `json:"routeOverrides"` // kept for per-channel account overrides
@@ -99,6 +134,7 @@ func DefaultConfig() Config {
 		Port:              DefaultPort,
 		WorkBuddyAPIKey:   NewChannelAPIKey("wb"),
 		WorkBuddyAIAPIKey: NewChannelAPIKey("ai"),
+		QwenWorkAPIKey:    NewChannelAPIKey("qw"),
 		RequireAPIKey:     true,
 		Desensitize:       true,
 		RouteOverrides:    map[string]string{},
@@ -110,6 +146,8 @@ func (c Config) KeyForProduct(product string) string {
 	switch NormalizeProduct(product) {
 	case ProductWorkBuddy:
 		return c.WorkBuddyAPIKey
+	case ProductQwenWork:
+		return c.QwenWorkAPIKey
 	default:
 		return c.WorkBuddyAIAPIKey
 	}
@@ -309,6 +347,9 @@ func (s *Store) load() error {
 			}
 			if strings.TrimSpace(cfg.WorkBuddyAIAPIKey) == "" {
 				cfg.WorkBuddyAIAPIKey = NewChannelAPIKey("ai")
+			}
+			if strings.TrimSpace(cfg.QwenWorkAPIKey) == "" {
+				cfg.QwenWorkAPIKey = NewChannelAPIKey("qw")
 			}
 			if cfg.RouteOverrides == nil {
 				cfg.RouteOverrides = map[string]string{}

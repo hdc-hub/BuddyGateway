@@ -27,15 +27,15 @@ func IsMediaModel(m config.ModelInfo) bool {
 
 const probeTTL = 24 * time.Hour
 
-// otherChannelIDs returns the set of model IDs present on the other channel.
+// otherChannelIDs returns the set of model IDs present on the other channels.
+// With three channels there is no single "other", so it collects every channel
+// except the requested one. The UI uses this to mark models that are also
+// reachable elsewhere.
 func (r *Router) otherChannelIDs(product string) map[string]bool {
-	other := config.ProductCodeBuddy
-	if config.NormalizeProduct(product) == config.ProductCodeBuddy {
-		other = config.ProductWorkBuddy
-	}
+	current := config.NormalizeProduct(product)
 	set := map[string]bool{}
 	for _, acc := range r.Store.Accounts() {
-		if !acc.Enabled || acc.Product != other {
+		if !acc.Enabled || acc.Product == "" || acc.Product == current {
 			continue
 		}
 		for _, m := range acc.Models {

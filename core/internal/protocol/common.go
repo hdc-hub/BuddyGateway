@@ -52,6 +52,8 @@ func ChannelFromPath(path string) string {
 		return config.ProductWorkBuddy
 	case strings.HasPrefix(path, "/workbuddy-ai/v1") || path == "/workbuddy-ai/health":
 		return config.ProductCodeBuddy
+	case strings.HasPrefix(path, "/qwenwork/v1") || path == "/qwenwork/health":
+		return config.ProductQwenWork
 	default:
 		return ""
 	}

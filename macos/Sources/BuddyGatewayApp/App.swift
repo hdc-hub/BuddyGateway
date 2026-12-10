@@ -188,6 +188,16 @@ struct MenuBarContentView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                HStack {
+                    Image(systemName: "sparkles")
+                        .foregroundStyle(.mint)
+                        .frame(width: 16)
+                    Text("QwenWork")
+                    Spacer()
+                    Text("\(state.status?.qwenworkAccounts ?? 0) 账号 · \(state.status?.qwenworkModels ?? 0) 模型")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             .font(.subheadline)
 

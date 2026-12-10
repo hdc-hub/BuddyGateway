@@ -27,6 +27,11 @@ func (c *Client) FetchModels(ctx context.Context, acc config.Account) ([]config.
 	if strings.TrimSpace(acc.BearerToken) == "" {
 		return nil, "no_credentials", fmt.Errorf("missing bearer token")
 	}
+	// QwenWork has no WorkBuddy-style catalog endpoint; it exposes a fixed set
+	// of tiers selected through the X-Model-Key header.
+	if config.NormalizeProduct(acc.Product) == config.ProductQwenWork {
+		return c.FetchQwenModels(acc)
+	}
 
 	bases := catalogCandidateBases(acc)
 	var (

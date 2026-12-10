@@ -5,6 +5,7 @@ struct GatewayConfig: Codable, Equatable {
     var port: Int
     var workbuddyApiKey: String
     var workbuddyAiApiKey: String
+    var qwenworkApiKey: String
     var requireApiKey: Bool
     var desensitize: Bool
     var routeOverrides: [String: String]?
@@ -24,12 +25,16 @@ struct GatewayStatus: Codable {
     var totalOutputTokens: Int64
     var workbuddyAccounts: Int
     var codebuddyAccounts: Int
+    var qwenworkAccounts: Int
     var workbuddyModels: Int
     var codebuddyModels: Int
+    var qwenworkModels: Int
     var workbuddyMedia: Int?
     var codebuddyMedia: Int?
+    var qwenworkMedia: Int?
     var workbuddyExcluded: Int?
     var codebuddyExcluded: Int?
+    var qwenworkExcluded: Int?
     var mergedModels: Int
     var config: GatewayConfig
 }
@@ -125,6 +130,7 @@ struct ChannelModels: Codable {
 struct ChannelModelsResponse: Codable {
     var workbuddy: ChannelModels
     var workbuddyAi: ChannelModels
+    var qwenwork: ChannelModels
     var probeStatuses: [String: [String: ModelStatus]]?
 }
 

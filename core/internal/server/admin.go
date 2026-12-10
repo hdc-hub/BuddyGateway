@@ -81,17 +81,21 @@ func (a *AdminServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	cfg := a.Proxy.Router.Store.Config()
 	accounts := a.Proxy.Router.Store.Accounts()
 
-	wbAcc, cbAcc := 0, 0
+	wbAcc, cbAcc, qwAcc := 0, 0, 0
 	for _, acc := range accounts {
-		if acc.Product == config.ProductWorkBuddy {
+		switch acc.Product {
+		case config.ProductWorkBuddy:
 			wbAcc++
-		} else {
+		case config.ProductQwenWork:
+			qwAcc++
+		default:
 			cbAcc++
 		}
 	}
 	// Counts reflect usable (static-filtered, probe-aware) models, not raw catalog size.
 	wbGroup := a.Proxy.Router.ChannelModelsFor(config.ProductWorkBuddy)
 	aiGroup := a.Proxy.Router.ChannelModelsFor(config.ProductCodeBuddy)
+	qwGroup := a.Proxy.Router.ChannelModelsFor(config.ProductQwenWork)
 
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
@@ -109,13 +113,17 @@ func (a *AdminServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"totalOutputTokens": a.Proxy.Logs.TotalOutputTok.Load(),
 		"workbuddyAccounts": wbAcc,
 		"codebuddyAccounts": cbAcc,
+		"qwenworkAccounts":  qwAcc,
 		"workbuddyModels":   wbGroup.ChatTotal,
 		"codebuddyModels":   aiGroup.ChatTotal,
+		"qwenworkModels":    qwGroup.ChatTotal,
 		"workbuddyMedia":    wbGroup.MediaTotal,
 		"codebuddyMedia":    aiGroup.MediaTotal,
+		"qwenworkMedia":     qwGroup.MediaTotal,
 		"workbuddyExcluded": wbGroup.StaticExcluded + wbGroup.UnavailableN,
 		"codebuddyExcluded": aiGroup.StaticExcluded + aiGroup.UnavailableN,
-		"mergedModels":      wbGroup.ChatTotal + aiGroup.ChatTotal,
+		"qwenworkExcluded":  qwGroup.StaticExcluded + qwGroup.UnavailableN,
+		"mergedModels":      wbGroup.ChatTotal + aiGroup.ChatTotal + qwGroup.ChatTotal,
 		"config":            cfg,
 	})
 }
@@ -343,9 +351,11 @@ func (a *AdminServer) handlePutRouting(w http.ResponseWriter, r *http.Request) {
 func (a *AdminServer) handleGetChannelModels(w http.ResponseWriter, r *http.Request) {
 	wb := a.Proxy.Router.ChannelModelsFor(config.ProductWorkBuddy)
 	ai := a.Proxy.Router.ChannelModelsFor(config.ProductCodeBuddy)
+	qw := a.Proxy.Router.ChannelModelsFor(config.ProductQwenWork)
 	writeAdminJSON(w, http.StatusOK, map[string]any{
 		"workbuddy":     wb,
 		"workbuddyAi":   ai,
+		"qwenwork":      qw,
 		"probeStatuses": a.Proxy.Router.Store.ModelStatuses(),
 	})
 }
@@ -389,6 +399,7 @@ func (a *AdminServer) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		RotateAPIKey         bool    `json:"rotateApiKey"`
 		RotateWorkBuddyKey   bool    `json:"rotateWorkBuddyKey"`
 		RotateWorkBuddyAIKey bool    `json:"rotateWorkBuddyAiKey"`
+		RotateQwenWorkKey    bool    `json:"rotateQwenworkKey"`
 		APIKey               *string `json:"apiKey"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -411,6 +422,9 @@ func (a *AdminServer) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if body.RotateWorkBuddyAIKey {
 			c.WorkBuddyAIAPIKey = config.NewChannelAPIKey("ai")
+		}
+		if body.RotateQwenWorkKey {
+			c.QwenWorkAPIKey = config.NewChannelAPIKey("qw")
 		}
 	})
 	if err != nil {

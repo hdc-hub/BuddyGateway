@@ -47,6 +47,10 @@ type OAuthSession struct {
 	AuthURL   string `json:"authUrl"`
 	CreatedAt int64  `json:"createdAt"`
 	ExpiresAt int64  `json:"expiresAt"`
+
+	// qwenFlow is set for QwenWork device authorization, which needs the PKCE
+	// verifier and machine id to poll. Never serialized to the UI.
+	qwenFlow *qwenFlow `json:"-"`
 }
 
 type PollResult struct {
@@ -75,17 +79,42 @@ func NewClient(httpClient *http.Client) *Client {
 
 func (c *Client) Start(ctx context.Context, product, site, label string) (OAuthSession, error) {
 	product = config.NormalizeProduct(product)
-	// Each product maps to exactly one site: WorkBuddy is domestic, WorkBuddy AI
-	// is international. The site is no longer a user choice, so any caller-supplied
-	// value is ignored to keep accounts consistent.
+	// Each product maps to exactly one site: WorkBuddy and QwenWork are
+	// domestic, WorkBuddy AI is international. The site is no longer a user
+	// choice, so any caller-supplied value is ignored to keep accounts consistent.
 	site = config.DefaultSiteForProduct(product)
+
+	now := time.Now()
+
+	// QwenWork uses a device authorization flow, not the plugin OAuth.
+	if product == config.ProductQwenWork {
+		flow, authURL, err := qwenStart()
+		if err != nil {
+			return OAuthSession{}, err
+		}
+		sess := OAuthSession{
+			SessionID: "oa_" + config.RandomHex(8),
+			Product:   product,
+			Site:      site,
+			Label:     strings.TrimSpace(label),
+			AuthURL:   authURL,
+			CreatedAt: now.UnixMilli(),
+			ExpiresAt: now.Add(qwenFlowTTL).UnixMilli(),
+			qwenFlow:  &flow,
+		}
+		c.mu.Lock()
+		c.pruneLocked(now.UnixMilli())
+		c.sessions[sess.SessionID] = sess
+		c.mu.Unlock()
+		return sess, nil
+	}
+
 	baseURL := PortalBaseURL(site)
 	nonce := config.RandomHex(8)
 	authState, authURL, err := c.requestAuthState(ctx, baseURL, nonce)
 	if err != nil {
 		return OAuthSession{}, err
 	}
-	now := time.Now()
 	sess := OAuthSession{
 		SessionID: "oa_" + config.RandomHex(8),
 		Product:   product,
@@ -116,6 +145,27 @@ func (c *Client) Poll(ctx context.Context, sessionID string) (PollResult, OAuthS
 		c.mu.Unlock()
 		return PollResult{Status: "expired", Message: "OAuth session expired, please restart login"}, sess, nil
 	}
+
+	// QwenWork device flow: poll the token endpoint with the PKCE verifier.
+	if sess.qwenFlow != nil {
+		payload, err := c.qwenPoll(ctx, *sess.qwenFlow)
+		if err != nil {
+			return PollResult{Status: "pending", Message: "network retry: " + err.Error()}, sess, nil
+		}
+		if payload == nil {
+			return PollResult{Status: "pending", Message: "waiting for browser login"}, sess, nil
+		}
+		tok := qwenTokenFromPayload(payload)
+		if tok == nil || tok.BearerToken == "" {
+			return PollResult{Status: "pending", Message: "waiting for browser login"}, sess, nil
+		}
+		acc := qwenAccountFromToken(tok, sess.qwenFlow.machineID, sess.Label)
+		c.mu.Lock()
+		delete(c.sessions, sessionID)
+		c.mu.Unlock()
+		return PollResult{Status: "success", Message: "authenticated", Token: tok, Account: &acc}, sess, nil
+	}
+
 	baseURL := PortalBaseURL(sess.Site)
 	endpoint := fmt.Sprintf("%s%s?state=%s", baseURL, pluginAuthTokenPath, url.QueryEscape(sess.AuthState))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -152,6 +202,9 @@ func (c *Client) Refresh(ctx context.Context, acc config.Account) (*TokenData, e
 	refreshToken := strings.TrimSpace(acc.RefreshToken)
 	if refreshToken == "" {
 		return nil, fmt.Errorf("account %s has no refresh token", acc.ID)
+	}
+	if config.NormalizeProduct(acc.Product) == config.ProductQwenWork {
+		return c.qwenRefresh(ctx, acc)
 	}
 	baseURL := PortalBaseURL(acc.Site)
 	endpoint := baseURL + pluginAuthTokenRefreshPath

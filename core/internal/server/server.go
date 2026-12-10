@@ -118,9 +118,10 @@ func (p *ProxyServer) BuildHandler() http.Handler {
 	}
 	mux := http.NewServeMux()
 
-	// Two independent channel APIs (unified /v1 retired for external clients).
+	// Independent channel APIs (unified /v1 retired for external clients).
 	registerChannelRoutes(mux, "/workbuddy", h)
 	registerChannelRoutes(mux, "/workbuddy-ai", h)
+	registerChannelRoutes(mux, "/qwenwork", h)
 
 	// Root health (no auth) for quick liveness checks.
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -131,6 +132,7 @@ func (p *ProxyServer) BuildHandler() http.Handler {
 			"channels": []string{
 				"GET http://" + p.addrForResponse() + "/workbuddy/health",
 				"GET http://" + p.addrForResponse() + "/workbuddy-ai/health",
+				"GET http://" + p.addrForResponse() + "/qwenwork/health",
 			},
 		})
 	})
@@ -159,7 +161,7 @@ func (p *ProxyServer) BuildHandler() http.Handler {
 			w.WriteHeader(http.StatusNotFound)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"error": map[string]any{
-					"message": "unified /v1 has been retired; use /workbuddy/v1 or /workbuddy-ai/v1",
+					"message": "unified /v1 has been retired; use /workbuddy/v1, /workbuddy-ai/v1, or /qwenwork/v1",
 					"type":    "not_found",
 				},
 			})
@@ -192,16 +194,16 @@ func (p *ProxyServer) BuildHandler() http.Handler {
 	})
 }
 
-// normalizeChannelPath makes the two channel prefixes tolerant of the common
+// normalizeChannelPath makes the channel prefixes tolerant of the common
 // variants clients send:
 //
 //	/workbuddy/models            -> /workbuddy/v1/models
 //	/workbuddy/v1/v1/messages    -> /workbuddy/v1/messages
 //	/workbuddy/messages          -> /workbuddy/v1/messages
 //
-// Paths outside the two channel prefixes are returned unchanged.
+// Paths outside the channel prefixes are returned unchanged.
 func normalizeChannelPath(p string) string {
-	for _, prefix := range []string{"/workbuddy-ai", "/workbuddy"} {
+	for _, prefix := range []string{"/workbuddy-ai", "/workbuddy", "/qwenwork"} {
 		if p == prefix || p == prefix+"/" {
 			return prefix + "/health"
 		}

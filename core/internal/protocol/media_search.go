@@ -9,11 +9,24 @@ import (
 	"strings"
 	"time"
 
+	"buddy-gateway/internal/config"
 	"buddy-gateway/internal/upstream"
 )
 
+func rejectQwenMediaSearch(w http.ResponseWriter, r *http.Request, feature string) bool {
+	if ChannelFromPath(r.URL.Path) != config.ProductQwenWork {
+		return false
+	}
+	writeOpenAIError(w, http.StatusBadRequest, "unsupported_feature",
+		feature+" is not supported on the qwenwork channel")
+	return true
+}
+
 // HandleImageGenerations serves POST /v1/images/generations.
 func (h *Handler) HandleImageGenerations(w http.ResponseWriter, r *http.Request) {
+	if rejectQwenMediaSearch(w, r, "image generation") {
+		return
+	}
 	started := time.Now()
 	raw, err := readBodyLimited(r, 16<<20)
 	if err != nil {
@@ -74,6 +87,9 @@ func (h *Handler) HandleImageGenerations(w http.ResponseWriter, r *http.Request)
 
 // HandleImageEdits serves POST /v1/images/edits (supports both multipart/form-data and JSON).
 func (h *Handler) HandleImageEdits(w http.ResponseWriter, r *http.Request) {
+	if rejectQwenMediaSearch(w, r, "image editing") {
+		return
+	}
 	started := time.Now()
 	var (
 		model          string
@@ -197,6 +213,9 @@ func buildImageData(urls []string, responseFormat string) []map[string]any {
 
 // HandleSearch serves POST /v1/search (official upstream /agenttool/v1/search).
 func (h *Handler) HandleSearch(w http.ResponseWriter, r *http.Request) {
+	if rejectQwenMediaSearch(w, r, "web search") {
+		return
+	}
 	started := time.Now()
 	raw, err := readBodyLimited(r, 4<<20)
 	if err != nil {
@@ -247,6 +266,9 @@ func (h *Handler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 
 // HandleWebFetch serves POST /v1/webfetch (official upstream /agenttool/v1/webfetch).
 func (h *Handler) HandleWebFetch(w http.ResponseWriter, r *http.Request) {
+	if rejectQwenMediaSearch(w, r, "webfetch") {
+		return
+	}
 	started := time.Now()
 	raw, err := readBodyLimited(r, 4<<20)
 	if err != nil {
@@ -297,6 +319,9 @@ func (h *Handler) HandleWebFetch(w http.ResponseWriter, r *http.Request) {
 
 // HandleAgenticSearch serves POST /v1/agentic_search.
 func (h *Handler) HandleAgenticSearch(w http.ResponseWriter, r *http.Request) {
+	if rejectQwenMediaSearch(w, r, "agentic search") {
+		return
+	}
 	started := time.Now()
 	raw, err := readBodyLimited(r, 4<<20)
 	if err != nil {

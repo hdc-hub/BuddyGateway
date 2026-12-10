@@ -3,7 +3,7 @@ import AppKit
 
 struct RoutingView: View {
     @EnvironmentObject var state: AppState
-    @State private var selectedChannel: String = "workbuddy" // "workbuddy" | "workbuddy-ai"
+    @State private var selectedChannel: String = "workbuddy" // "workbuddy" | "workbuddy-ai" | "qwenwork"
     @State private var searchText: String = ""
     @State private var showMedia: Bool = false
     @State private var showUnavailable: Bool = false
@@ -11,15 +11,48 @@ struct RoutingView: View {
 
     private var channel: ChannelModels? {
         guard let cm = state.channelModels else { return nil }
-        return selectedChannel == "workbuddy" ? cm.workbuddy : cm.workbuddyAi
+        switch selectedChannel {
+        case "workbuddy": return cm.workbuddy
+        case "workbuddy-ai": return cm.workbuddyAi
+        case "qwenwork": return cm.qwenwork
+        default: return cm.workbuddy
+        }
     }
 
     private var channelTitle: String {
-        selectedChannel == "workbuddy" ? "WorkBuddy" : "WorkBuddy AI"
+        switch selectedChannel {
+        case "workbuddy": return "WorkBuddy"
+        case "workbuddy-ai": return "WorkBuddy AI"
+        case "qwenwork": return "QwenWork"
+        default: return "WorkBuddy"
+        }
+    }
+
+    private var channelIcon: String {
+        switch selectedChannel {
+        case "workbuddy": return "briefcase.fill"
+        case "workbuddy-ai": return "chevron.left.forwardslash.chevron.right"
+        case "qwenwork": return "sparkles"
+        default: return "briefcase.fill"
+        }
+    }
+
+    private var channelColor: Color {
+        switch selectedChannel {
+        case "workbuddy": return .blue
+        case "workbuddy-ai": return .purple
+        case "qwenwork": return .mint
+        default: return .blue
+        }
     }
 
     private var channelBasePath: String {
-        selectedChannel == "workbuddy" ? "/workbuddy/v1" : "/workbuddy-ai/v1"
+        switch selectedChannel {
+        case "workbuddy": return "/workbuddy/v1"
+        case "workbuddy-ai": return "/workbuddy-ai/v1"
+        case "qwenwork": return "/qwenwork/v1"
+        default: return "/workbuddy/v1"
+        }
     }
 
     private var filteredChat: [ModelView] {
@@ -50,6 +83,7 @@ struct RoutingView: View {
                 Picker("", selection: $selectedChannel) {
                     Text("WorkBuddy").tag("workbuddy")
                     Text("WorkBuddy AI").tag("workbuddy-ai")
+                    Text("QwenWork").tag("qwenwork")
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 230)
@@ -57,9 +91,9 @@ struct RoutingView: View {
 
             // Channel API bar
             HStack(spacing: 10) {
-                Label(channelTitle, systemImage: selectedChannel == "workbuddy" ? "briefcase.fill" : "chevron.left.forwardslash.chevron.right")
+                Label(channelTitle, systemImage: channelIcon)
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(selectedChannel == "workbuddy" ? .blue : .purple)
+                    .foregroundStyle(channelColor)
                 Text("http://127.0.0.1:\(state.status?.config.port ?? 8787)\(channelBasePath)")
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
@@ -88,7 +122,7 @@ struct RoutingView: View {
                     .frame(width: 230)
                 Spacer()
                 Button {
-                    Task { await state.probeChannel(selectedChannel == "workbuddy" ? "workbuddy" : "codebuddy") }
+                    Task { await state.probeChannel(selectedChannel) }
                 } label: {
                     if state.isProbing {
                         ProgressView().controlSize(.small)
@@ -217,7 +251,7 @@ struct RoutingView: View {
                 Image(systemName: "doc.on.doc")
             }.buttonStyle(.borderless)
             Button {
-                Task { await state.probeChannel(selectedChannel == "workbuddy" ? "workbuddy" : "codebuddy", onlyModel: m.id) }
+                Task { await state.probeChannel(selectedChannel, onlyModel: m.id) }
             } label: {
                 Text("重测")
             }
@@ -254,7 +288,7 @@ struct RoutingView: View {
             Text(m.statusText).font(.caption2).foregroundStyle(.red)
             Spacer()
             Button {
-                Task { await state.probeChannel(selectedChannel == "workbuddy" ? "workbuddy" : "codebuddy", onlyModel: m.id) }
+                Task { await state.probeChannel(selectedChannel, onlyModel: m.id) }
             } label: { Text("重测") }
             .buttonStyle(.bordered).controlSize(.small)
             .disabled(state.isProbing)

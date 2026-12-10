@@ -50,6 +50,7 @@ struct MainWindowView: View {
                     Section("账号与模型") {
                         sidebarRow(.workbuddy, count: state.status?.workbuddyModels ?? 0, active: (state.status?.workbuddyAccounts ?? 0) > 0, accent: .blue)
                         sidebarRow(.codebuddy, count: state.status?.codebuddyModels ?? 0, active: (state.status?.codebuddyAccounts ?? 0) > 0, accent: .purple)
+                        sidebarRow(.qwenwork, count: state.status?.qwenworkModels ?? 0, active: (state.status?.qwenworkAccounts ?? 0) > 0, accent: .mint)
                     }
                     Section("网关管理") {
                         sidebarRow(.routing, count: state.status?.mergedModels ?? 0, active: false, accent: .teal)
@@ -91,6 +92,8 @@ struct MainWindowView: View {
                         ChannelView(product: "workbuddy")
                     case .codebuddy:
                         ChannelView(product: "codebuddy")
+                    case .qwenwork:
+                        ChannelView(product: "qwenwork")
                     case .routing:
                         RoutingView()
                     case .setup:

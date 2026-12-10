@@ -173,6 +173,9 @@ func ParseModelPrefix(raw string) (forcedProduct, modelID string) {
 		{"cb/", config.ProductCodeBuddy},
 		{"cb:", config.ProductCodeBuddy},
 		{"codebuddy/", config.ProductCodeBuddy},
+		{"qw/", config.ProductQwenWork},
+		{"qw:", config.ProductQwenWork},
+		{"qwenwork/", config.ProductQwenWork},
 	} {
 		if strings.HasPrefix(lower, p.prefix) {
 			return p.product, strings.TrimSpace(s[len(p.prefix):])
@@ -225,7 +228,7 @@ func (r *Router) SelectAccount(ctx context.Context, requestedModel, preferredPro
 	if targetProduct == "" && cleanModel != "" {
 		if ov, ok := cfg.RouteOverrides[cleanModel]; ok && ov != "" {
 			switch ov {
-			case config.ProductWorkBuddy, config.ProductCodeBuddy:
+			case config.ProductWorkBuddy, config.ProductCodeBuddy, config.ProductQwenWork:
 				targetProduct = ov
 			default:
 				targetAccountID = ov

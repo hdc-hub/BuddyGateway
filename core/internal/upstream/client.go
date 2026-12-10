@@ -211,6 +211,11 @@ func IsClientCanceled(err error) bool {
 }
 
 func (c *Client) Chat(ctx context.Context, req ChatRequest, onEvent func(StreamEvent)) (ChatResult, error) {
+	// QwenWork uses a completely different wire protocol (Cosy signed requests
+	// and double-wrapped SSE), so it never goes through the WorkBuddy path.
+	if config.NormalizeProduct(req.Account.Product) == config.ProductQwenWork {
+		return c.qwenChat(ctx, req, onEvent)
+	}
 	res, err := c.chatOnce(ctx, req, onEvent)
 	// Automatic one-time fallback: if desensitize is on and upstream still hits 11128 before any output, fold system into user.
 	if err != nil && req.Desensitize && !req.FoldSystem && Is11128Error(err) && res.Content == "" && res.Reasoning == "" && len(res.ToolCalls) == 0 {

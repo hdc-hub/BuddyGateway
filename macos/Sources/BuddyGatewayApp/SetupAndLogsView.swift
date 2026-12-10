@@ -8,7 +8,7 @@ struct SetupView: View {
     private var cfg: GatewayConfig {
         state.status?.config ?? GatewayConfig(
             host: "127.0.0.1", port: 8787,
-            workbuddyApiKey: "", workbuddyAiApiKey: "",
+            workbuddyApiKey: "", workbuddyAiApiKey: "", qwenworkApiKey: "",
             requireApiKey: true, desensitize: true, routeOverrides: nil
         )
     }
@@ -20,7 +20,7 @@ struct SetupView: View {
             VStack(alignment: .leading, spacing: 18) {
                 Text("客户端接入与网关设置")
                     .font(.title2.weight(.semibold))
-                Text("跨渠道的全局 /v1 入口已停用，仅保留两个独立渠道入口，各自使用独立 API Key。")
+                Text("跨渠道的全局 /v1 入口已停用，仅保留三个独立渠道入口，各自使用独立 API Key。")
                     .font(.caption)
                     .foregroundStyle(.orange)
 
@@ -74,6 +74,17 @@ struct SetupView: View {
                     sampleModel: "gpt-5.6-sol",
                     fastModel: "gpt-5.6-luna",
                     sampleImage: "hy-image-3.5"
+                )
+
+                channelCard(
+                    title: "QwenWork 独立 API",
+                    color: .mint,
+                    basePath: "/qwenwork/v1",
+                    key: cfg.qwenworkApiKey,
+                    rotateAction: { Task { await state.updateConfig(rotateQwenworkKey: true) } },
+                    sampleModel: "qwen4-max",
+                    fastModel: "qwenwork-standard",
+                    sampleImage: ""
                 )
             }
             .padding(20)
@@ -246,9 +257,9 @@ struct LogsView: View {
                             Text(log.model.isEmpty ? log.path : log.model)
                                 .font(.system(.caption, design: .monospaced).weight(.medium))
                             if let prod = log.product, !prod.isEmpty {
-                                Text(prod == "workbuddy" ? "WorkBuddy" : "WorkBuddy AI")
+                                Text(AppState.productLabel(prod))
                                     .font(.caption2)
-                                    .foregroundStyle(prod == "workbuddy" ? .blue : .purple)
+                                    .foregroundStyle(prod == "workbuddy" ? .blue : (prod == "qwenwork" ? .mint : .purple))
                             }
                             Spacer()
                             if let inTok = log.promptTokens, let outTok = log.outputTokens, inTok + outTok > 0 {

@@ -4,6 +4,7 @@ import AppKit
 enum SidebarItem: String, CaseIterable, Identifiable {
     case workbuddy = "WorkBuddy"
     case codebuddy = "WorkBuddy AI"
+    case qwenwork = "QwenWork"
     case routing = "模型路由"
     case setup = "客户端接入"
     case logs = "请求日志"
@@ -13,6 +14,7 @@ enum SidebarItem: String, CaseIterable, Identifiable {
         switch self {
         case .workbuddy: return "briefcase.fill"
         case .codebuddy: return "chevron.left.forwardslash.chevron.right"
+        case .qwenwork: return "sparkles"
         case .routing: return "arrow.triangle.branch"
         case .setup: return "slider.horizontal.3"
         case .logs: return "list.bullet.rectangle"
@@ -212,6 +214,19 @@ final class AppState: ObservableObject {
         accounts.filter { $0.product == "codebuddy" }
     }
 
+    var qwenworkAccounts: [AccountInfo] {
+        accounts.filter { $0.product == "qwenwork" }
+    }
+
+    static func productLabel(_ product: String) -> String {
+        switch product {
+        case "workbuddy": return "WorkBuddy"
+        case "codebuddy": return "WorkBuddy AI"
+        case "qwenwork": return "QwenWork"
+        default: return product
+        }
+    }
+
     func refreshAll() async {
         // Fetch each endpoint independently so one failure cannot hide logged-in accounts.
         async let st: GatewayStatus? = try? ipc.request(path: "/admin/status")
@@ -370,7 +385,7 @@ final class AppState: ObservableObject {
     // Manual "probe all usable models" for one channel (static filtering is automatic; this is the active check).
     func probeChannel(_ product: String, onlyModel: String? = nil) async {
         isProbing = true
-        probeProgress = onlyModel == nil ? "正在探测 \(product == "workbuddy" ? "WorkBuddy" : "WorkBuddy AI") 全部候选模型..." : "正在探测 \(onlyModel ?? "")..."
+        probeProgress = onlyModel == nil ? "正在探测 \(Self.productLabel(product)) 全部候选模型..." : "正在探测 \(onlyModel ?? "")..."
         defer {
             isProbing = false
             probeProgress = ""
@@ -399,13 +414,15 @@ final class AppState: ObservableObject {
     }
 
     func updateConfig(port: Int? = nil, desensitize: Bool? = nil, requireApiKey: Bool? = nil,
-                      rotateWorkBuddyKey: Bool = false, rotateWorkBuddyAIKey: Bool = false) async {
+                      rotateWorkBuddyKey: Bool = false, rotateWorkBuddyAIKey: Bool = false,
+                      rotateQwenworkKey: Bool = false) async {
         var dict: [String: Any] = [:]
         if let p = port { dict["port"] = p }
         if let d = desensitize { dict["desensitize"] = d }
         if let r = requireApiKey { dict["requireApiKey"] = r }
         if rotateWorkBuddyKey { dict["rotateWorkBuddyKey"] = true }
         if rotateWorkBuddyAIKey { dict["rotateWorkBuddyAiKey"] = true }
+        if rotateQwenworkKey { dict["rotateQwenworkKey"] = true }
         guard let body = try? JSONSerialization.data(withJSONObject: dict) else { return }
         do {
             let _: SimpleOKResponse = try await ipc.request(method: "PUT", path: "/admin/config", body: body)

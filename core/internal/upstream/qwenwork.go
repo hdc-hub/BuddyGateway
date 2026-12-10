@@ -1,0 +1,504 @@
+package upstream
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/md5"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"buddy-gateway/internal/config"
+)
+
+// ---------------------------------------------------------------------------
+// QwenWork (千问办公) upstream
+//
+// QwenWork differs from WorkBuddy in three ways:
+//   1. every request must carry a "Cosy" signature (no plain bearer auth);
+//   2. responses are double-wrapped SSE: data:{"body":"<inner chunk>"}
+//   3. the tier is selected by the X-Model-Key header, and the body must
+//      contain business.product or the gateway answers 503.
+//
+// The signature is the legacy MD5 chain, which upstream still accepts, so no
+// WebAssembly component is needed.
+// ---------------------------------------------------------------------------
+
+const (
+	qwenGateway   = "https://gateway.qwenwork.cn"
+	qwenInferPath = "/algo/api/v2/service/pro/sse/agent_chat_generation"
+	qwenVersion   = "2.1.0"
+	qwenRelease   = "2.1.0-26111315"
+
+	// Public key extracted from the official client; used to wrap the
+	// per-request AES key that protects the user info blob.
+	qwenRSAPublicKey = `-----BEGIN PUBLIC KEY-----
+MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDA8iMH5c02LilrsERw9t6Pv5Nc
+4k6Pz1EaDicBMpdpxKduSZu5OANqUq8er4GM95omAGIOPOh+Nx0spthYA2BqGz+l
+6HRkPJ7S236FZz73In/KVuLnwI8JJ2CbuJap8kvheCCZpmAWpb/cPx/3Vr/J6I17
+XcW+ML9FoCI6AOvOzwIDAQAB
+-----END PUBLIC KEY-----`
+
+	// qwenMaxTokens is the hard ceiling the upstream enforces.
+	qwenMaxTokens = 32000
+)
+
+var qwenRSAKey *rsa.PublicKey
+
+func qwenPublicKey() (*rsa.PublicKey, error) {
+	if qwenRSAKey != nil {
+		return qwenRSAKey, nil
+	}
+	block, _ := pem.Decode([]byte(qwenRSAPublicKey))
+	if block == nil {
+		return nil, fmt.Errorf("qwenwork: invalid embedded RSA public key")
+	}
+	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("qwenwork: parse RSA public key: %w", err)
+	}
+	rk, ok := pub.(*rsa.PublicKey)
+	if !ok {
+		return nil, fmt.Errorf("qwenwork: embedded key is not RSA")
+	}
+	qwenRSAKey = rk
+	return rk, nil
+}
+
+// qwenSignMaterial is the per-request identity material: a random 16-byte AES
+// key, its RSA-wrapped form (Cosy-Key) and the encrypted user info blob.
+type qwenSignMaterial struct {
+	cosyKey string
+	info    string
+	uid     string
+}
+
+func qwenAESEncrypt(plaintext, key string) (string, error) {
+	block, err := aes.NewCipher([]byte(key))
+	if err != nil {
+		return "", err
+	}
+	iv := []byte(key)[:aes.BlockSize]
+	data := []byte(plaintext)
+	// PKCS#7 padding
+	pad := aes.BlockSize - len(data)%aes.BlockSize
+	data = append(data, bytes.Repeat([]byte{byte(pad)}, pad)...)
+	out := make([]byte, len(data))
+	cipher.NewCBCEncrypter(block, iv).CryptBlocks(out, data)
+	return base64.StdEncoding.EncodeToString(out), nil
+}
+
+func qwenRandomKey() (string, error) {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func qwenBuildMaterial(acc config.Account) (*qwenSignMaterial, error) {
+	key, err := qwenRandomKey()
+	if err != nil {
+		return nil, err
+	}
+	userInfo := map[string]any{
+		"uid":                  acc.UserID,
+		"aid":                  "",
+		"name":                 acc.UserName,
+		"email":                acc.Email,
+		"security_oauth_token": acc.BearerToken,
+	}
+	raw, err := json.Marshal(userInfo)
+	if err != nil {
+		return nil, err
+	}
+	info, err := qwenAESEncrypt(string(raw), key)
+	if err != nil {
+		return nil, err
+	}
+	pub, err := qwenPublicKey()
+	if err != nil {
+		return nil, err
+	}
+	wrapped, err := rsa.EncryptPKCS1v15(rand.Reader, pub, []byte(key))
+	if err != nil {
+		return nil, err
+	}
+	return &qwenSignMaterial{
+		cosyKey: base64.StdEncoding.EncodeToString(wrapped),
+		info:    info,
+		uid:     acc.UserID,
+	}, nil
+}
+
+// qwenAuthHeaders builds the Authorization + Cosy-* headers. The signature is
+// md5(o + "\n" + cosyKey + "\n" + ts + "\n" + body + "\n" + path).
+func qwenAuthHeaders(m *qwenSignMaterial, body, path string, ts int64, requestID string) map[string]string {
+	header := map[string]any{
+		"version":     "v1",
+		"requestId":   requestID,
+		"info":        m.info,
+		"cosyVersion": "1.0.0",
+		"ideVersion":  "1.0.0",
+	}
+	hj, _ := json.Marshal(header)
+	o := base64.StdEncoding.EncodeToString(hj)
+
+	p := path
+	if i := strings.Index(p, "?"); i > 0 {
+		p = p[:i]
+	}
+	p = strings.TrimPrefix(p, "/algo")
+
+	signStr := o + "\n" + m.cosyKey + "\n" + fmt.Sprint(ts) + "\n" + body + "\n" + p
+	sum := md5.Sum([]byte(signStr))
+	return map[string]string{
+		"Authorization": "Bearer COSY." + o + "." + hex.EncodeToString(sum[:]),
+		"Cosy-Key":      m.cosyKey,
+		"Cosy-Date":     fmt.Sprint(ts),
+		"Cosy-User":     m.uid,
+	}
+}
+
+// qwenBuildBody converts a protocol-neutral ChatRequest into the QwenWork wire
+// format. business.product is mandatory: without it the gateway returns 503.
+func qwenBuildBody(req ChatRequest, model, requestID, sessionID string, reasoning bool) (map[string]any, error) {
+	messages := req.Messages
+	if len(messages) == 0 {
+		return nil, fmt.Errorf("qwenwork: no messages")
+	}
+
+	maxTok := req.MaxTokens
+	if maxTok <= 0 {
+		maxTok = 8192
+	}
+	if maxTok > qwenMaxTokens {
+		maxTok = qwenMaxTokens
+	}
+
+	params := map[string]any{"max_tokens": maxTok}
+	if req.Temperature != nil {
+		params["temperature"] = *req.Temperature
+	}
+	if req.TopP != nil {
+		params["top_p"] = *req.TopP
+	}
+	if req.Stop != nil {
+		params["stop"] = req.Stop
+	}
+	if tc := normalizeToolChoice(req.ToolChoice); tc != nil {
+		params["tool_choice"] = tc
+	}
+
+	body := map[string]any{
+		"request_id":   requestID,
+		"session_id":   sessionID,
+		"version":      "3",
+		"agent_id":     "agent_common",
+		"task_id":      "common",
+		"stream":       true,
+		"chat_task":    "FREE_INPUT",
+		"session_type": "qoder_work",
+		"is_reply":     true,
+		"is_retry":     false,
+		"source":       1,
+		"model_config": map[string]any{
+			"key":              model,
+			"display_name":     model,
+			"model":            "",
+			"format":           "openai",
+			"is_vl":            true,
+			"is_reasoning":     reasoning,
+			"api_key":          "",
+			"url":              "",
+			"source":           "system",
+			"max_input_tokens": 131072,
+		},
+		"messages":   messages,
+		"parameters": params,
+		"business": map[string]any{
+			"product": "qoder_work",
+			"type":    "agent",
+			"version": "1",
+		},
+	}
+	if len(req.Tools) > 0 {
+		body["tools"] = sanitizeTools(req.Tools)
+	}
+	if tc := normalizeToolChoice(req.ToolChoice); tc != nil {
+		body["tool_choice"] = tc
+	}
+	return body, nil
+}
+
+// qwenEnvelope unwraps the double SSE layer: data:{"body":"<inner JSON>"}.
+func qwenEnvelope(raw string) (map[string]any, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "[DONE]" {
+		return nil, false
+	}
+	var value any
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		return nil, false
+	}
+	for depth := 0; depth < 6; depth++ {
+		m, ok := value.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		inner, has := m["body"]
+		if !has {
+			// Reached the real chunk.
+			if len(m) == 0 {
+				return nil, false
+			}
+			return m, true
+		}
+		switch v := inner.(type) {
+		case string:
+			if strings.TrimSpace(v) == "" || strings.TrimSpace(v) == "[DONE]" {
+				return nil, false
+			}
+			var next any
+			if err := json.Unmarshal([]byte(v), &next); err != nil {
+				return nil, false
+			}
+			value = next
+		case map[string]any:
+			value = v
+		default:
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+// qwenChat performs one QwenWork inference and streams events to onEvent.
+func (c *Client) qwenChat(ctx context.Context, req ChatRequest, onEvent func(StreamEvent)) (ChatResult, error) {
+	started := time.Now()
+	// req.Model is the public ID; the upstream needs the real tier key.
+	model := qwenResolveTier(req.Model)
+
+	requestID := config.RandomHex(16)
+	sessionID := config.RandomHex(16)
+	reasoning := !strings.EqualFold(strings.TrimSpace(req.ReasoningEffort), "none") &&
+		!strings.EqualFold(strings.TrimSpace(req.ReasoningEffort), "off")
+
+	body, err := qwenBuildBody(req, model, requestID, sessionID, reasoning)
+	if err != nil {
+		return ChatResult{}, err
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return ChatResult{}, err
+	}
+
+	mat, err := qwenBuildMaterial(req.Account)
+	if err != nil {
+		return ChatResult{}, fmt.Errorf("qwenwork sign: %w", err)
+	}
+	ts := time.Now().Unix()
+	auth := qwenAuthHeaders(mat, string(payload), qwenInferPath, ts, requestID)
+
+	target := qwenGateway + qwenInferPath + "?FetchKeys=llm_model_result&AgentId=agent_common"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(payload))
+	if err != nil {
+		return ChatResult{}, err
+	}
+	for k, v := range auth {
+		httpReq.Header.Set(k, v)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "text/event-stream")
+	httpReq.Header.Set("User-Agent", "QwenWork/"+qwenVersion)
+	httpReq.Header.Set("X-QwenWork-Version", qwenVersion)
+	httpReq.Header.Set("X-QwenWork-Release-Version", qwenRelease)
+	httpReq.Header.Set("X-QwenWork-Channel", "stable")
+	httpReq.Header.Set("X-Model-Key", model)
+	httpReq.Header.Set("X-Model-Source", "system")
+	httpReq.Header.Set("X-Request-Id", requestID)
+	httpReq.Header.Set("Cosy-Version", qwenVersion)
+	httpReq.Header.Set("Cosy-ClientType", "6")
+	httpReq.Header.Set("Cosy-Business-Product", "qoder_work")
+	httpReq.Header.Set("Cosy-Business-Type", "agent")
+	httpReq.Header.Set("Cosy-Scene", "qwork")
+	httpReq.Header.Set("Login-Version", "v2")
+
+	resp, err := c.HTTP.Do(httpReq)
+	if err != nil {
+		if IsClientCanceled(err) || ctx.Err() != nil {
+			return ChatResult{}, fmt.Errorf("%w: %v", ErrClientCanceled, err)
+		}
+		return ChatResult{}, fmt.Errorf("upstream transport error (%s): %w", target, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+		code, msg := parseErrorPayload(raw, resp.StatusCode)
+		return ChatResult{}, &UpstreamError{Status: resp.StatusCode, Code: code, Message: msg}
+	}
+
+	return c.qwenReadStream(resp.Body, model, started, onEvent)
+}
+
+// qwenReadStream consumes the double-wrapped SSE body and assembles the result.
+func (c *Client) qwenReadStream(body io.Reader, model string, started time.Time, onEvent func(StreamEvent)) (ChatResult, error) {
+	res := ChatResult{Model: model}
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 0, 64<<10), 8<<20)
+
+	toolByIndex := map[int]*ToolCall{}
+	finished := false
+	firstToken := false
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		raw := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if raw == "[DONE]" {
+			break
+		}
+		chunk, ok := qwenEnvelope(raw)
+		if !ok {
+			continue
+		}
+		if errMsg := qwenChunkError(chunk); errMsg != "" {
+			return res, &UpstreamError{Status: http.StatusBadGateway, Message: errMsg}
+		}
+		if id, ok := chunk["id"].(string); ok && res.ID == "" {
+			res.ID = id
+		}
+		if u, ok := chunk["usage"].(map[string]any); ok {
+			res.Usage = parseUsage(u)
+			if onEvent != nil {
+				uCopy := res.Usage
+				onEvent(StreamEvent{Type: "usage", Usage: &uCopy})
+			}
+		}
+		choices, _ := chunk["choices"].([]any)
+		for _, ci := range choices {
+			cm, ok := ci.(map[string]any)
+			if !ok {
+				continue
+			}
+			delta, ok := cm["delta"].(map[string]any)
+			if !ok {
+				delta, _ = cm["message"].(map[string]any)
+			}
+			if delta != nil {
+				if txt, ok := delta["content"].(string); ok && txt != "" {
+					res.Content += txt
+					if !firstToken {
+						firstToken = true
+						res.FirstTokenMs = time.Since(started).Milliseconds()
+					}
+					if onEvent != nil {
+						onEvent(StreamEvent{Type: "text", Text: txt})
+					}
+				}
+				if think, ok := delta["reasoning_content"].(string); ok && think != "" {
+					res.Reasoning += think
+					if !firstToken {
+						firstToken = true
+						res.FirstTokenMs = time.Since(started).Milliseconds()
+					}
+					if onEvent != nil {
+						onEvent(StreamEvent{Type: "thinking", Thinking: think})
+					}
+				}
+				if calls, ok := delta["tool_calls"].([]any); ok {
+					for _, tc := range calls {
+						tm, ok := tc.(map[string]any)
+						if !ok {
+							continue
+						}
+						idx := int(asFloat(tm["index"]))
+						entry, exists := toolByIndex[idx]
+						if !exists {
+							entry = &ToolCall{Index: idx, Type: "function"}
+							toolByIndex[idx] = entry
+						}
+						if id, ok := tm["id"].(string); ok && id != "" {
+							entry.ID = id
+						}
+						if fn, ok := tm["function"].(map[string]any); ok {
+							if name, ok := fn["name"].(string); ok && name != "" {
+								entry.Name += name
+							}
+							if args, ok := fn["arguments"].(string); ok && args != "" {
+								entry.Arguments += args
+							}
+						}
+						if onEvent != nil {
+							onEvent(StreamEvent{
+								Type:          "tool_delta",
+								ToolIndex:     idx,
+								ToolID:        entry.ID,
+								ToolName:      entry.Name,
+								ToolArgsDelta: entry.Arguments,
+							})
+						}
+					}
+				}
+			}
+			if fr, ok := cm["finish_reason"].(string); ok && fr != "" && fr != "null" {
+				res.FinishReason = fr
+				finished = true
+				if onEvent != nil {
+					onEvent(StreamEvent{Type: "finish", FinishReason: fr})
+				}
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		if IsClientCanceled(err) {
+			return res, fmt.Errorf("%w: %v", ErrClientCanceled, err)
+		}
+		return res, fmt.Errorf("qwenwork stream read: %w", err)
+	}
+
+	for _, tc := range toolByIndex {
+		res.ToolCalls = append(res.ToolCalls, *tc)
+	}
+	if res.FinishReason == "" && len(res.ToolCalls) > 0 {
+		res.FinishReason = "tool_calls"
+	}
+	if !finished && res.Content == "" && res.Reasoning == "" && len(res.ToolCalls) == 0 {
+		return res, fmt.Errorf("qwenwork returned no content")
+	}
+	res.TotalMs = time.Since(started).Milliseconds()
+	return res, nil
+}
+
+// qwenChunkError extracts an in-stream error payload, if any.
+func qwenChunkError(chunk map[string]any) string {
+	if errObj, ok := chunk["error"].(map[string]any); ok {
+		if msg, ok := errObj["message"].(string); ok && msg != "" {
+			return msg
+		}
+		if msg, ok := errObj["msg"].(string); ok && msg != "" {
+			return msg
+		}
+	}
+	if code, ok := chunk["code"].(string); ok && code != "" && code != "0" {
+		if msg, ok := chunk["message"].(string); ok && msg != "" {
+			return fmt.Sprintf("%s: %s", code, msg)
+		}
+	}
+	return ""
+}

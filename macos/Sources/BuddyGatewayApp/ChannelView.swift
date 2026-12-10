@@ -13,7 +13,12 @@ struct ChannelView: View {
     @State private var selectedAccountId: String?
 
     private var productAccounts: [AccountInfo] {
-        product == "workbuddy" ? state.workbuddyAccounts : state.codebuddyAccounts
+        switch product {
+        case "workbuddy": return state.workbuddyAccounts
+        case "codebuddy": return state.codebuddyAccounts
+        case "qwenwork": return state.qwenworkAccounts
+        default: return []
+        }
     }
 
     private var activeAccount: AccountInfo? {
@@ -35,18 +40,30 @@ struct ChannelView: View {
     }
 
     private var titleText: String {
-        product == "workbuddy" ? "WorkBuddy" : "WorkBuddy AI"
+        AppState.productLabel(product)
     }
 
     private var subtitleText: String {
-        product == "workbuddy"
-            ? "腾讯 WorkBuddy 通道（默认国内站 · 独立 OAuth 登录，无需运行桌面端）"
-            : "腾讯 WorkBuddy AI 通道（默认国际站 · 独立 OAuth 登录，无需运行 CLI）"
+        switch product {
+        case "workbuddy":
+            return "腾讯 WorkBuddy 通道（默认国内站 · 独立 OAuth 登录，无需运行桌面端）"
+        case "codebuddy":
+            return "腾讯 WorkBuddy AI 通道（默认国际站 · 独立 OAuth 登录，无需运行 CLI）"
+        case "qwenwork":
+            return "阿里云 千问办公 通道（默认国内站 · 独立 OAuth 登录，无需运行官方客户端）"
+        default:
+            return ""
+        }
     }
 
     private var channelGroup: ChannelModels? {
         guard let cm = state.channelModels else { return nil }
-        return product == "workbuddy" ? cm.workbuddy : cm.workbuddyAi
+        switch product {
+        case "workbuddy": return cm.workbuddy
+        case "codebuddy": return cm.workbuddyAi
+        case "qwenwork": return cm.qwenwork
+        default: return nil
+        }
     }
 
     private var usableModels: [ModelView] {
@@ -86,7 +103,7 @@ struct ChannelView: View {
                 }
                 Spacer()
                 Button {
-                    selectedSite = product == "workbuddy" ? "domestic" : "global"
+                    selectedSite = product == "workbuddy" || product == "qwenwork" ? "domestic" : "global"
                     customLabel = ""
                     showAddSheet = true
                 } label: {
@@ -193,9 +210,14 @@ struct ChannelView: View {
             }
             Spacer()
             Button("查看用量") {
-                let url = acc.site == "domestic"
-                    ? "https://www.codebuddy.cn/profile/plan"
-                    : "https://www.codebuddy.ai/profile/usage"
+                let url: String
+                if acc.product == "qwenwork" {
+                    url = "https://qwenwork.cn"
+                } else if acc.site == "domestic" {
+                    url = "https://www.codebuddy.cn/profile/plan"
+                } else {
+                    url = "https://www.codebuddy.ai/profile/usage"
+                }
                 if let u = URL(string: url) { NSWorkspace.shared.open(u) }
             }
             .buttonStyle(.bordered)
@@ -209,7 +231,7 @@ struct ChannelView: View {
     private var emptyAccountsCard: some View {        HStack(spacing: 14) {
             Image(systemName: "person.crop.circle.badge.plus")
                 .font(.system(size: 30))
-                .foregroundStyle(product == "workbuddy" ? .blue : .purple)
+                .foregroundStyle(product == "workbuddy" ? .blue : (product == "qwenwork" ? .mint : .purple))
             VStack(alignment: .leading, spacing: 3) {
                 Text("尚未登录 \(titleText) 账号")
                     .font(.headline)
@@ -219,7 +241,7 @@ struct ChannelView: View {
             }
             Spacer()
             Button("立即扫码登录") {
-                selectedSite = product == "workbuddy" ? "domestic" : "global"
+                selectedSite = product == "workbuddy" || product == "qwenwork" ? "domestic" : "global"
                 customLabel = ""
                 showAddSheet = true
             }
@@ -242,6 +264,13 @@ struct ChannelView: View {
         return .green
     }
 
+    /// Site badge tint: QwenWork is its own channel, so it gets its own color
+    /// instead of the domestic/international blue/purple pair.
+    private func siteBadgeColor(_ acc: AccountInfo) -> Color {
+        if acc.product == "qwenwork" { return .mint }
+        return acc.site == "domestic" ? .blue : .purple
+    }
+
     @ViewBuilder
     private func accountCard(_ acc: AccountInfo) -> some View {
         let isSelected = activeAccount?.id == acc.id
@@ -258,8 +287,8 @@ struct ChannelView: View {
                     .font(.caption2)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background((acc.site == "domestic" ? Color.blue : Color.purple).opacity(0.15), in: Capsule())
-                    .foregroundStyle(acc.site == "domestic" ? .blue : .purple)
+                    .background(siteBadgeColor(acc).opacity(0.15), in: Capsule())
+                    .foregroundStyle(siteBadgeColor(acc))
                 Spacer()
                 Toggle("", isOn: Binding(
                     get: { acc.enabled },
@@ -306,7 +335,7 @@ struct ChannelView: View {
             HStack(spacing: 8) {
                 if needsRelogin(acc) {
                     Button {
-                        selectedSite = product == "workbuddy" ? "domestic" : "global"
+                        selectedSite = product == "workbuddy" || product == "qwenwork" ? "domestic" : "global"
                         customLabel = acc.label
                         showAddSheet = true
                     } label: {
@@ -499,11 +528,12 @@ struct ChannelView: View {
                 }
             }
 
-            // Each product is bound to exactly one site: WorkBuddy is the domestic
-            // service, WorkBuddy AI is the international one. No user choice.
+            // Each product is bound to exactly one site: WorkBuddy and QwenWork are
+            // domestic, WorkBuddy AI is the international one. No user choice.
             HStack(spacing: 8) {
                 Text("站点区域")
-                Text(product == "workbuddy" ? "国内站（workbuddy.cn）" : "国际站（workbuddy.ai）")
+                Text(product == "workbuddy" ? "国内站（workbuddy.cn）"
+                    : (product == "qwenwork" ? "国内站（qwenwork.cn）" : "国际站（workbuddy.ai）"))
                     .fontWeight(.medium)
                 Spacer()
             }
@@ -562,7 +592,7 @@ struct ChannelView: View {
         .padding(22)
         .frame(width: 440, height: 250)
         .onAppear {
-            selectedSite = product == "workbuddy" ? "domestic" : "global"
+            selectedSite = product == "workbuddy" || product == "qwenwork" ? "domestic" : "global"
         }
         .onChange(of: state.oauthInProgress) { _, inProgress in
             if !inProgress && state.oauthStatusText.contains("登录成功") {

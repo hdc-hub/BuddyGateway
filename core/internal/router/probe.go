@@ -151,6 +151,10 @@ func classifyProbeError(err error) string {
 	// 11158: the model exists but the account's plan/user type cannot use it.
 	case strings.Contains(msg, "11158") || strings.Contains(msg, "not allowed for user"):
 		return "unsupported"
+	// QwenWork reports a tier that the current plan does not include with this
+	// message (HTTP 403 or an in-stream error).
+	case strings.Contains(msg, "model is not available for this user"):
+		return "unsupported"
 	case strings.Contains(msg, "14018") || strings.Contains(msg, "credits exhausted") ||
 		strings.Contains(msg, "quota") || strings.Contains(msg, "insufficient") || strings.Contains(msg, "402"):
 		return "quota"
