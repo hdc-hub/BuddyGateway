@@ -1,18 +1,19 @@
 # BuddyGateway
 
-把腾讯 **WorkBuddy / WorkBuddy AI** 的全部模型，通过本地网关反向代理出来，供
-**Claude Code / Codex CLI / OpenCode** 等本地 Agent 直接使用。
+把腾讯 **WorkBuddy / WorkBuddy AI** 与阿里云 **QwenWork（千问办公）** 的模型，通过
+本地网关反向代理出来，供 **Claude Code / Codex CLI / OpenCode** 等本地 Agent 直接使用。
 
 原生 macOS SwiftUI 应用 + 内嵌纯 Go 零依赖内核。登录走 App 内浏览器 OAuth 扫码，
-**不需要安装 WorkBuddy 客户端**。
+**不需要安装 WorkBuddy 或千问办公客户端**。
 
 ---
 
 ## 功能
 
-- **两个独立渠道**，各自独立 API、独立 Key、独立模型列表：
+- **三个独立渠道**，各自独立 API、独立 Key、独立模型列表：
   - `/workbuddy/v1/*` —— 腾讯 WorkBuddy（国内站）
   - `/workbuddy-ai/v1/*` —— WorkBuddy AI（国际站）
+  - `/qwenwork/v1/*` —— 阿里云千问办公（国内站，14 档位含 `qwen4-max`）
 - **三种协议齐全**：OpenAI Chat Completions、OpenAI Responses、Anthropic Messages
 - 另有**生图**与**官方搜索 / 网页抓取**
 - **渠道锁定**：渠道下不存在的模型直接 404，绝不跨渠道回退
@@ -78,7 +79,7 @@ BUDDY_BUILD_DIR=/path/to/tmp scripts/build-app.sh   # 中间产物目录
 
 1. 打开 `BuddyGateway.app`（菜单栏出现图标）
 2. 点「添加账号」→ 浏览器扫码登录
-   - WorkBuddy 固定国内站，WorkBuddy AI 固定国际站（无需选择）
+   - WorkBuddy 与 QwenWork 固定国内站，WorkBuddy AI 固定国际站（无需选择）
 3. 在「客户端接入」页复制对应渠道的配置片段，粘贴到你的 Agent
 
 ### 接入地址
@@ -87,8 +88,9 @@ BUDDY_BUILD_DIR=/path/to/tmp scripts/build-app.sh   # 中间产物目录
 |---|---|
 | WorkBuddy | `http://127.0.0.1:8787/workbuddy/v1` |
 | WorkBuddy AI | `http://127.0.0.1:8787/workbuddy-ai/v1` |
+| QwenWork | `http://127.0.0.1:8787/qwenwork/v1` |
 
-网关带路径容错：`/workbuddy/models`、`/workbuddy/v1/v1/models` 等写法都能识别。
+网关带路径容错：`/workbuddy/models`、`/qwenwork/v1/v1/models` 等写法都能识别。
 统一 `/v1` 入口已停用（返回 404）。
 
 ### Claude Code
@@ -124,7 +126,7 @@ BUDDY_API_KEY="<你的网关 Key>"
 
 | 文件 | 内容 |
 |---|---|
-| `config.json` | 网关端口与两个渠道的 API Key |
+| `config.json` | 网关端口与三个渠道的 API Key |
 | `accounts.json` | 登录凭据、积分、模型目录 |
 | `model-status.json` | 模型探测结果（24 小时有效） |
 | `admin.sock` | 管理用 Unix socket |
@@ -190,6 +192,9 @@ cd .. && scripts/build-app.sh
 - 「未探测」只是还没跑过探测，**不代表不可用**。想看真实状态，
   去「模型路由」页点一次「一键探测」。
 - 探测会消耗少量积分。
+- QwenWork 渠道只有对话模型：`/images`、`/search`、`/webfetch` 等路径会返回
+  `unsupported_feature`。
+- QwenWork 的 token 被上游限制时，表现为部分档位 403；在账号卡上重新登录即可恢复。
 
 ---
 
