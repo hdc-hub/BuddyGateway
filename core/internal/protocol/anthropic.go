@@ -49,12 +49,13 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 
 	sel, err := h.channelSelect(r.Context(), r, req.Model, false)
 	if err != nil {
+		st, _, aType := channelSelectFailure(err)
 		recordLog(h.Logs, LogEntry{
 			Protocol: "anthropic", Method: r.Method, Path: r.URL.Path,
-			Model: req.Model, Status: http.StatusServiceUnavailable,
+			Model: req.Model, Status: st,
 			Stream: req.Stream, LatencyMs: time.Since(started).Milliseconds(), Error: err.Error(),
 		})
-		writeAnthropicError(w, http.StatusServiceUnavailable, "overloaded_error", err.Error())
+		writeAnthropicError(w, st, aType, err.Error())
 		return
 	}
 

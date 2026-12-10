@@ -68,6 +68,16 @@ func (h *Handler) channelSelect(ctx context.Context, r *http.Request, model stri
 	return h.Router.SelectAccount(ctx, model, strings.TrimSpace(r.Header.Get("X-Product-Channel")))
 }
 
+// channelSelectFailure classifies a channel selection error. A model that is
+// absent from (or excluded on) the requested channel is a hard 404 — channel
+// isolation never falls back — while everything else is a transient 503.
+func channelSelectFailure(err error) (status int, code, anthropicType string) {
+	if strings.Contains(err.Error(), "not available on") {
+		return http.StatusNotFound, "model_not_found", "not_found_error"
+	}
+	return http.StatusServiceUnavailable, "service_unavailable", "overloaded_error"
+}
+
 const builtinWebSearchToolName = "__buddy_web_search__"
 
 var builtinWebSearchToolDef = map[string]any{

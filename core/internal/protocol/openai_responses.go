@@ -46,12 +46,13 @@ func (h *Handler) HandleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 	tools, enableSearch := responsesToolsToChatTools(req.Tools)
 	sel, err := h.channelSelect(r.Context(), r, req.Model, false)
 	if err != nil {
+		st, code, _ := channelSelectFailure(err)
 		recordLog(h.Logs, LogEntry{
 			Protocol: "openai-responses", Method: r.Method, Path: r.URL.Path,
-			Model: req.Model, Status: http.StatusServiceUnavailable,
+			Model: req.Model, Status: st,
 			Stream: req.Stream, LatencyMs: time.Since(started).Milliseconds(), Error: err.Error(),
 		})
-		writeOpenAIError(w, http.StatusServiceUnavailable, "service_unavailable", err.Error())
+		writeOpenAIError(w, st, code, err.Error())
 		return
 	}
 

@@ -148,17 +148,12 @@ func (h *Handler) HandleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 
 	sel, err := h.channelSelect(r.Context(), r, req.Model, false)
 	if err != nil {
+		st, code, _ := channelSelectFailure(err)
 		recordLog(h.Logs, LogEntry{
 			Protocol: "openai-chat", Method: r.Method, Path: r.URL.Path,
-			Model: req.Model, Status: http.StatusServiceUnavailable,
+			Model: req.Model, Status: st,
 			Stream: req.Stream, LatencyMs: time.Since(started).Milliseconds(), Error: err.Error(),
 		})
-		code := "service_unavailable"
-		st := http.StatusServiceUnavailable
-		if strings.Contains(err.Error(), "not available on") {
-			code = "model_not_found"
-			st = http.StatusNotFound
-		}
 		writeOpenAIError(w, st, code, err.Error())
 		return
 	}

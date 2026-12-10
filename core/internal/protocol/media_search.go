@@ -49,11 +49,12 @@ func (h *Handler) HandleImageGenerations(w http.ResponseWriter, r *http.Request)
 
 	sel, err := h.channelSelect(r.Context(), r, req.Model, true)
 	if err != nil {
+		st, code, _ := channelSelectFailure(err)
 		recordLog(h.Logs, LogEntry{
 			Protocol: "images", Method: r.Method, Path: r.URL.Path, Model: req.Model,
-			Status: http.StatusServiceUnavailable, LatencyMs: time.Since(started).Milliseconds(), Error: err.Error(),
+			Status: st, LatencyMs: time.Since(started).Milliseconds(), Error: err.Error(),
 		})
-		writeOpenAIError(w, http.StatusServiceUnavailable, "service_unavailable", err.Error())
+		writeOpenAIError(w, st, code, err.Error())
 		return
 	}
 
@@ -159,7 +160,8 @@ func (h *Handler) HandleImageEdits(w http.ResponseWriter, r *http.Request) {
 
 	sel, err := h.channelSelect(r.Context(), r, model, true)
 	if err != nil {
-		writeOpenAIError(w, http.StatusServiceUnavailable, "service_unavailable", err.Error())
+		st, code, _ := channelSelectFailure(err)
+		writeOpenAIError(w, st, code, err.Error())
 		return
 	}
 
@@ -235,7 +237,8 @@ func (h *Handler) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	sel, err := h.channelSelect(r.Context(), r, "", false)
 	if err != nil {
-		writeOpenAIError(w, http.StatusServiceUnavailable, "service_unavailable", err.Error())
+		st, code, _ := channelSelectFailure(err)
+		writeOpenAIError(w, st, code, err.Error())
 		return
 	}
 	res, err := h.Router.Upstream.WebSearch(r.Context(), upstream.WebSearchRequest{
@@ -288,7 +291,8 @@ func (h *Handler) HandleWebFetch(w http.ResponseWriter, r *http.Request) {
 	}
 	sel, err := h.channelSelect(r.Context(), r, "", false)
 	if err != nil {
-		writeOpenAIError(w, http.StatusServiceUnavailable, "service_unavailable", err.Error())
+		st, code, _ := channelSelectFailure(err)
+		writeOpenAIError(w, st, code, err.Error())
 		return
 	}
 	res, err := h.Router.Upstream.WebFetch(r.Context(), upstream.WebFetchRequest{
@@ -338,7 +342,8 @@ func (h *Handler) HandleAgenticSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	sel, err := h.channelSelect(r.Context(), r, "", false)
 	if err != nil {
-		writeOpenAIError(w, http.StatusServiceUnavailable, "service_unavailable", err.Error())
+		st, code, _ := channelSelectFailure(err)
+		writeOpenAIError(w, st, code, err.Error())
 		return
 	}
 
