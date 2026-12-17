@@ -10,9 +10,11 @@ import (
 
 // staticExcluded matches upstream catalog entries that are NOT usable as chat
 // models: internal completion/rewrite models, tiny local models, legacy aliases,
-// and vendor alias placeholders. Requests to these return 11102 or aren't chat.
+// vendor alias placeholders, and tiers this account type cannot call at all
+// (gpt-5.6 returns 11158 for personal_free_user). Requests to these return
+// 11102/11158 or aren't chat.
 var staticExcluded = regexp.MustCompile(
-	`(?i)^(codewise-|completion-|.*-taco-completion$|hunyuan-3b$|hunyuan-7b|wb-lite$|auto$|default$|default-model$|default-1\.[0-9]+$|quick-answer$)`,
+	`(?i)^(codewise-|completion-|.*-taco-completion$|hunyuan-3b$|hunyuan-7b|wb-lite$|auto$|default$|default-model$|default-1\.[0-9]+$|quick-answer$|gpt-5\.6-.*$)`,
 )
 
 // IsStaticExcluded reports whether a catalog model is unusable as a chat model.
