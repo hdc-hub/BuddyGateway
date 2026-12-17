@@ -22,6 +22,31 @@ func IsStaticExcluded(id string) bool {
 	return staticExcluded.MatchString(strings.TrimSpace(id))
 }
 
+// codebuddyAllowlist pins the WorkBuddy AI (international) channel to its two
+// free chat models. Everything else on that channel is paid or rejected for
+// this account type (e.g. gpt-5.6 returns 11158), so it is excluded from the
+// chat catalog entirely. Media models are unaffected.
+var codebuddyAllowlist = map[string]bool{
+	"hy4flash-free":       true,
+	"deepseek-v4.1-flash": true,
+}
+
+// IsExcludedForProduct reports whether a model is excluded on a channel: the
+// global static rules, or the WorkBuddy AI chat allowlist.
+func IsExcludedForProduct(product string, m config.ModelInfo) bool {
+	if IsStaticExcluded(m.ID) {
+		return true
+	}
+	if IsMediaModel(m) {
+		return false
+	}
+	if config.NormalizeProduct(product) == config.ProductCodeBuddy &&
+		!codebuddyAllowlist[strings.TrimSpace(m.ID)] {
+		return true
+	}
+	return false
+}
+
 // IsMediaModel reports whether a model belongs to the folded media group.
 func IsMediaModel(m config.ModelInfo) bool {
 	return m.Category == "image" || m.Category == "video"
@@ -88,7 +113,7 @@ func (r *Router) ChannelModelsFor(product string) config.ChannelModels {
 				out.Media = append(out.Media, view)
 				continue
 			}
-			if IsStaticExcluded(m.ID) {
+			if IsExcludedForProduct(product, m) {
 				out.StaticExcluded++
 				continue
 			}

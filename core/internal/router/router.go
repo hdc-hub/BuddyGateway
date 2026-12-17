@@ -347,7 +347,7 @@ func (r *Router) SelectChannelAccount(ctx context.Context, product, modelID stri
 		found := false
 		for _, a := range pool {
 			if m, ok := findAccountModel(a, cleanModel); ok {
-				if IsStaticExcluded(m.ID) {
+				if IsExcludedForProduct(product, m) {
 					continue
 				}
 				if IsMediaModel(m) && !allowMedia {

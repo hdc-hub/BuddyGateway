@@ -46,7 +46,7 @@ func (r *Router) ProbeModels(ctx context.Context, product, onlyModel string) ([]
 	}
 	for _, acc := range usableAccounts {
 		for _, m := range acc.Models {
-			if IsMediaModel(m) || IsStaticExcluded(m.ID) {
+			if IsMediaModel(m) || IsExcludedForProduct(product, m) {
 				continue
 			}
 			if onlyModel != "" && !strings.EqualFold(m.ID, onlyModel) {

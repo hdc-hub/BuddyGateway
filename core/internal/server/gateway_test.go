@@ -233,9 +233,9 @@ func TestThreeProtocolsAndMediaSearch(t *testing.T) {
 		t.Fatalf("unexpected openai chat output: %+v", choice)
 	}
 
-	// 3. OpenAI Responses (streaming named events) -> routes gpt-6-astra to CodeBuddy
+	// 3. OpenAI Responses (streaming named events) -> routes deepseek-v4.1-flash to CodeBuddy
 	r2 := doPost("/workbuddy-ai/v1/responses", map[string]string{"Authorization": "Bearer sk-test-ai"},
-		`{"model":"gpt-6-astra","input":"hi","stream":true}`)
+		`{"model":"deepseek-v4.1-flash","input":"hi","stream":true}`)
 	defer r2.Body.Close()
 	if r2.StatusCode != 200 {
 		t.Fatalf("responses status %d", r2.StatusCode)
@@ -253,7 +253,7 @@ func TestThreeProtocolsAndMediaSearch(t *testing.T) {
 
 	// 4. Anthropic Messages (streaming strict state machine with x-api-key)
 	r3 := doPost("/workbuddy-ai/v1/messages", map[string]string{"x-api-key": "sk-test-ai"},
-		`{"model":"gpt-6-astra","max_tokens":128,"stream":true,"system":"You are Claude Code, Anthropic's official CLI for Claude.","messages":[{"role":"user","content":"hi"}]}`)
+		`{"model":"deepseek-v4.1-flash","max_tokens":128,"stream":true,"system":"You are Claude Code, Anthropic's official CLI for Claude.","messages":[{"role":"user","content":"hi"}]}`)
 	defer r3.Body.Close()
 	if r3.StatusCode != 200 {
 		b, _ := io.ReadAll(r3.Body)
@@ -308,7 +308,9 @@ func TestThreeProtocolsAndMediaSearch(t *testing.T) {
 	_ = json.NewDecoder(ar.Body).Decode(&st)
 	ar.Body.Close()
 	// Counts now reflect usable chat models only (media models counted separately).
-	if int(st["workbuddyModels"].(float64)) != 2 || int(st["codebuddyModels"].(float64)) != 2 {
+	// CodeBuddy is pinned to its free allowlist, so only deepseek-v4.1-flash
+	// from the fixture counts there.
+	if int(st["workbuddyModels"].(float64)) != 2 || int(st["codebuddyModels"].(float64)) != 1 {
 		t.Fatalf("unexpected admin status counts: %+v", st)
 	}
 	if int(st["workbuddyMedia"].(float64)) != 1 {
