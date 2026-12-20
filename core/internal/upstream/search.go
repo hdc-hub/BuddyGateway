@@ -221,7 +221,7 @@ func (c *Client) AgenticSearch(ctx context.Context, acc config.Account, query st
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		code, msg := parseErrorPayload(raw, resp.StatusCode)
+		code, msg := parseResponseError(resp, raw)
 		return AgenticSearchResult{}, &UpstreamError{Status: resp.StatusCode, Code: code, Message: msg}
 	}
 
@@ -293,7 +293,7 @@ func (c *Client) postAgentTool(ctx context.Context, acc config.Account, path str
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		code, msg := parseErrorPayload(raw, resp.StatusCode)
+		code, msg := parseResponseError(resp, raw)
 		return &UpstreamError{Status: resp.StatusCode, Code: code, Message: msg, RetryAfter: resp.Header.Get("Retry-After")}
 	}
 	return json.Unmarshal(raw, out)

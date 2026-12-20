@@ -47,7 +47,7 @@ func (c *Client) FetchQwenCredits(ctx context.Context, acc config.Account) confi
 		return snap
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, msg := parseErrorPayload(raw, resp.StatusCode)
+		_, msg := parseResponseError(resp, raw)
 		snap.LastError = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg)
 		return snap
 	}

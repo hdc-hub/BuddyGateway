@@ -80,7 +80,7 @@ func (c *Client) Image(ctx context.Context, req ImageRequest) (ImageResult, erro
 		return ImageResult{}, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		code, msg := parseErrorPayload(raw, resp.StatusCode)
+		code, msg := parseResponseError(resp, raw)
 		return ImageResult{}, &UpstreamError{
 			Status:     resp.StatusCode,
 			Code:       code,

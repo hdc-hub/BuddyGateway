@@ -202,7 +202,7 @@ func (h *Handler) ExecuteChatWithSearch(
 }
 
 func (h *Handler) callWithCooldown(ctx context.Context, req upstream.ChatRequest, onEvent func(upstream.StreamEvent)) (upstream.ChatResult, error) {
-	res, err := h.Router.Upstream.Chat(ctx, req, onEvent)
+	res, err := h.Router.ChatWithAuthRetry(ctx, req, onEvent)
 	if err != nil {
 		var ue *upstream.UpstreamError
 		if errors.As(err, &ue) && (ue.Status == http.StatusTooManyRequests || ue.Code == 6004) {

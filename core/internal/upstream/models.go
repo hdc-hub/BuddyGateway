@@ -137,7 +137,7 @@ func (c *Client) fetchModelRows(ctx context.Context, endpoint string, headers ht
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, msg := parseErrorPayload(raw, resp.StatusCode)
+		_, msg := parseResponseError(resp, raw)
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, msg)
 	}
 	return extractModelRowsFromJSON(raw), nil

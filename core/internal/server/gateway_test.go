@@ -307,10 +307,8 @@ func TestThreeProtocolsAndMediaSearch(t *testing.T) {
 	var st map[string]any
 	_ = json.NewDecoder(ar.Body).Decode(&st)
 	ar.Body.Close()
-	// Counts now reflect usable chat models only (media models counted separately).
-	// CodeBuddy is pinned to its free allowlist, so only deepseek-v4.1-flash
-	// from the fixture counts there.
-	if int(st["workbuddyModels"].(float64)) != 2 || int(st["codebuddyModels"].(float64)) != 1 {
+	// Counts reflect usable chat models only (media models counted separately).
+	if int(st["workbuddyModels"].(float64)) != 2 || int(st["codebuddyModels"].(float64)) != 2 {
 		t.Fatalf("unexpected admin status counts: %+v", st)
 	}
 	if int(st["workbuddyMedia"].(float64)) != 1 {
@@ -393,5 +391,36 @@ func TestChannelIsolation(t *testing.T) {
 		if m.Product != config.ProductWorkBuddy {
 			t.Fatalf("channel /models leaked foreign product: %+v", m)
 		}
+	}
+
+	// WorkBuddy AI /models exposes all non-excluded models on that channel (e.g. both gpt-6-astra and deepseek-v4.1-flash).
+	reqAI, _ := http.NewRequest(http.MethodGet, ts.URL+"/workbuddy-ai/v1/models", nil)
+	reqAI.Header.Set("Authorization", "Bearer sk-test-ai")
+	rmAI, _ := http.DefaultClient.Do(reqAI)
+	defer rmAI.Body.Close()
+	var mlAI struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	_ = json.NewDecoder(rmAI.Body).Decode(&mlAI)
+	if len(mlAI.Data) != 2 {
+		t.Fatalf("expected 2 WorkBuddy AI models, got %+v", mlAI.Data)
+	}
+
+	// CORS allows localhost origins and blocks arbitrary external origins.
+	reqLocal, _ := http.NewRequest(http.MethodGet, ts.URL+"/health", nil)
+	reqLocal.Header.Set("Origin", "http://localhost:3000")
+	rLocal, _ := http.DefaultClient.Do(reqLocal)
+	rLocal.Body.Close()
+	if got := rLocal.Header.Get("Access-Control-Allow-Origin"); got != "http://localhost:3000" {
+		t.Fatalf("expected local origin CORS header, got %q", got)
+	}
+	reqEvil, _ := http.NewRequest(http.MethodGet, ts.URL+"/health", nil)
+	reqEvil.Header.Set("Origin", "https://evil.example")
+	rEvil, _ := http.DefaultClient.Do(reqEvil)
+	rEvil.Body.Close()
+	if got := rEvil.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("expected no CORS header for external origin, got %q", got)
 	}
 }

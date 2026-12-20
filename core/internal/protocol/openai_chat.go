@@ -21,10 +21,11 @@ func (h *Handler) HandleModels(w http.ResponseWriter, r *http.Request) {
 	if ch != "" {
 		grouped := h.Router.ChannelModelsFor(ch)
 		onlyAvailable := r.URL.Query().Get("only_available") != "0"
-		for _, m := range append(append([]config.ModelView{}, grouped.Chat...), grouped.Media...) {
-			if onlyAvailable && m.Status == "unavailable" {
-				continue
-			}
+		list := append(append([]config.ModelView{}, grouped.Chat...), grouped.Media...)
+		if !onlyAvailable {
+			list = append(list, grouped.Unavailable...)
+		}
+		for _, m := range list {
 			data = append(data, modelViewToOpenAI(m, ch, now))
 		}
 	} else {

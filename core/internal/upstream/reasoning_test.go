@@ -1,6 +1,9 @@
 package upstream
 
-import "testing"
+import (
+	"net/http"
+	"testing"
+)
 
 func TestApplyReasoningPreservesMedium(t *testing.T) {
 	body := map[string]any{}
@@ -31,5 +34,24 @@ func TestApplyReasoningPreservesMedium(t *testing.T) {
 	applyReasoning(body, "none", nil, "")
 	if _, ok := body["reasoning_effort"]; ok {
 		t.Fatalf("none should not force reasoning_effort")
+	}
+}
+
+func TestParseResponseErrorExtractsWWWAuthenticateAndHidesHTML(t *testing.T) {
+	resp := &http.Response{
+		StatusCode: http.StatusUnauthorized,
+		Header: http.Header{
+			"Www-Authenticate": []string{`Bearer realm="copilot", error="invalid_token", error_description="Session has been revoked, please login again"`},
+		},
+	}
+	_, msg := parseResponseError(resp, []byte(`<html><head><title>401 Authorization Required</title></head></html>`))
+	if msg != "invalid_token: Session has been revoked, please login again" {
+		t.Fatalf("unexpected message: %q", msg)
+	}
+
+	respNoHdr := &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}}
+	_, msg2 := parseResponseError(respNoHdr, []byte(`<html><body>401</body></html>`))
+	if msg2 != "Unauthorized" {
+		t.Fatalf("expected status text fallback, got %q", msg2)
 	}
 }

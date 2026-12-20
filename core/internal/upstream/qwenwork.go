@@ -347,7 +347,7 @@ func (c *Client) qwenChat(ctx context.Context, req ChatRequest, onEvent func(Str
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
-		code, msg := parseErrorPayload(raw, resp.StatusCode)
+		code, msg := parseResponseError(resp, raw)
 		return ChatResult{}, &UpstreamError{Status: resp.StatusCode, Code: code, Message: msg}
 	}
 
@@ -360,9 +360,19 @@ func (c *Client) qwenReadStream(body io.Reader, model string, started time.Time,
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64<<10), 8<<20)
 
+	var contentBuf strings.Builder
+	var thinkBuf strings.Builder
 	toolByIndex := map[int]*ToolCall{}
+	var toolOrder []int
 	finished := false
 	firstToken := false
+
+	markFirst := func() {
+		if !firstToken {
+			firstToken = true
+			res.FirstTokenMs = time.Since(started).Milliseconds()
+		}
+	}
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -384,10 +394,13 @@ func (c *Client) qwenReadStream(body io.Reader, model string, started time.Time,
 			res.ID = id
 		}
 		if u, ok := chunk["usage"].(map[string]any); ok {
-			res.Usage = parseUsage(u)
-			if onEvent != nil {
-				uCopy := res.Usage
-				onEvent(StreamEvent{Type: "usage", Usage: &uCopy})
+			parsed := parseUsage(u)
+			if parsed.PromptTokens > 0 || parsed.CompletionTokens > 0 || parsed.TotalTokens > 0 {
+				res.Usage = parsed
+				if onEvent != nil {
+					uCopy := res.Usage
+					onEvent(StreamEvent{Type: "usage", Usage: &uCopy})
+				}
 			}
 		}
 		choices, _ := chunk["choices"].([]any)
@@ -401,57 +414,76 @@ func (c *Client) qwenReadStream(body io.Reader, model string, started time.Time,
 				delta, _ = cm["message"].(map[string]any)
 			}
 			if delta != nil {
-				if txt, ok := delta["content"].(string); ok && txt != "" {
-					res.Content += txt
-					if !firstToken {
-						firstToken = true
-						res.FirstTokenMs = time.Since(started).Milliseconds()
+				if think, ok := delta["reasoning_content"].(string); ok && think != "" {
+					markFirst()
+					prev := thinkBuf.String()
+					if len(prev) > 0 && len(think) > len(prev) && strings.HasPrefix(think, prev) {
+						think = think[len(prev):]
 					}
+					if think != "" {
+						thinkBuf.WriteString(think)
+						if onEvent != nil {
+							onEvent(StreamEvent{Type: "thinking", Thinking: think})
+						}
+					}
+				}
+				if txt, ok := delta["content"].(string); ok && txt != "" {
+					markFirst()
+					contentBuf.WriteString(txt)
 					if onEvent != nil {
 						onEvent(StreamEvent{Type: "text", Text: txt})
 					}
 				}
-				if think, ok := delta["reasoning_content"].(string); ok && think != "" {
-					res.Reasoning += think
-					if !firstToken {
-						firstToken = true
-						res.FirstTokenMs = time.Since(started).Milliseconds()
-					}
-					if onEvent != nil {
-						onEvent(StreamEvent{Type: "thinking", Thinking: think})
-					}
-				}
 				if calls, ok := delta["tool_calls"].([]any); ok {
-					for _, tc := range calls {
+					for pos, tc := range calls {
 						tm, ok := tc.(map[string]any)
 						if !ok {
 							continue
 						}
-						idx := int(asFloat(tm["index"]))
+						idx := pos
+						if v, hasIdx := tm["index"]; hasIdx {
+							idx = int(asFloat(v))
+						}
 						entry, exists := toolByIndex[idx]
 						if !exists {
 							entry = &ToolCall{Index: idx, Type: "function"}
 							toolByIndex[idx] = entry
+							toolOrder = append(toolOrder, idx)
 						}
 						if id, ok := tm["id"].(string); ok && id != "" {
 							entry.ID = id
 						}
+						if entry.ID == "" {
+							entry.ID = "call_" + config.RandomHex(8)
+						}
+						nameDelta := ""
+						argsDelta := ""
 						if fn, ok := tm["function"].(map[string]any); ok {
 							if name, ok := fn["name"].(string); ok && name != "" {
-								entry.Name += name
+								if entry.Name == "" {
+									entry.Name = name
+									nameDelta = name
+								} else if !strings.HasPrefix(entry.Name, name) {
+									entry.Name += name
+									nameDelta = name
+								}
 							}
 							if args, ok := fn["arguments"].(string); ok && args != "" {
 								entry.Arguments += args
+								argsDelta = args
 							}
 						}
-						if onEvent != nil {
-							onEvent(StreamEvent{
-								Type:          "tool_delta",
-								ToolIndex:     idx,
-								ToolID:        entry.ID,
-								ToolName:      entry.Name,
-								ToolArgsDelta: entry.Arguments,
-							})
+						if nameDelta != "" || argsDelta != "" {
+							markFirst()
+							if onEvent != nil {
+								onEvent(StreamEvent{
+									Type:          "tool_delta",
+									ToolIndex:     idx,
+									ToolID:        entry.ID,
+									ToolName:      nameDelta,
+									ToolArgsDelta: argsDelta,
+								})
+							}
 						}
 					}
 				}
@@ -459,9 +491,6 @@ func (c *Client) qwenReadStream(body io.Reader, model string, started time.Time,
 			if fr, ok := cm["finish_reason"].(string); ok && fr != "" && fr != "null" {
 				res.FinishReason = fr
 				finished = true
-				if onEvent != nil {
-					onEvent(StreamEvent{Type: "finish", FinishReason: fr})
-				}
 			}
 		}
 	}
@@ -472,16 +501,26 @@ func (c *Client) qwenReadStream(body io.Reader, model string, started time.Time,
 		return res, fmt.Errorf("qwenwork stream read: %w", err)
 	}
 
-	for _, tc := range toolByIndex {
-		res.ToolCalls = append(res.ToolCalls, *tc)
+	res.Content = contentBuf.String()
+	res.Reasoning = thinkBuf.String()
+	for _, idx := range toolOrder {
+		res.ToolCalls = append(res.ToolCalls, *toolByIndex[idx])
 	}
-	if res.FinishReason == "" && len(res.ToolCalls) > 0 {
-		res.FinishReason = "tool_calls"
+	if res.FinishReason == "" {
+		if len(res.ToolCalls) > 0 {
+			res.FinishReason = "tool_calls"
+		} else if finished || res.Content != "" || res.Reasoning != "" {
+			res.FinishReason = "stop"
+		}
 	}
 	if !finished && res.Content == "" && res.Reasoning == "" && len(res.ToolCalls) == 0 {
 		return res, fmt.Errorf("qwenwork returned no content")
 	}
 	res.TotalMs = time.Since(started).Milliseconds()
+	if onEvent != nil {
+		uCopy := res.Usage
+		onEvent(StreamEvent{Type: "finish", FinishReason: res.FinishReason, Usage: &uCopy})
+	}
 	return res, nil
 }
 

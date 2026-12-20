@@ -288,7 +288,7 @@ func (c *Client) chatOnce(ctx context.Context, req ChatRequest, onEvent func(Str
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
-		code, msg := parseErrorPayload(raw, resp.StatusCode)
+		code, msg := parseResponseError(resp, raw)
 		status := resp.StatusCode
 		// 14018 = credits exhausted / 额度耗尽. Surface as 402 with an actionable message.
 		if code == 14018 {
@@ -722,6 +722,50 @@ func parseUsage(m map[string]any) Usage {
 		u.ReasoningTokens = int(asFloat(cd["reasoning_tokens"]))
 	}
 	return u
+}
+
+func parseResponseError(resp *http.Response, raw []byte) (int, string) {
+	status := http.StatusBadGateway
+	if resp != nil && resp.StatusCode > 0 {
+		status = resp.StatusCode
+	}
+	code, msg := parseErrorPayload(raw, status)
+	isHTML := strings.HasPrefix(strings.ToLower(strings.TrimSpace(msg)), "<")
+	if resp != nil && (isHTML || (status == http.StatusUnauthorized && code == 0)) {
+		if authMsg := parseWWWAuthenticate(resp.Header.Get("WWW-Authenticate")); authMsg != "" {
+			return code, authMsg
+		}
+	}
+	if isHTML {
+		if txt := http.StatusText(status); txt != "" {
+			return code, txt
+		}
+	}
+	return code, msg
+}
+
+func parseWWWAuthenticate(header string) string {
+	if strings.TrimSpace(header) == "" {
+		return ""
+	}
+	extractAttr := func(key string) string {
+		marker := key + `="`
+		idx := strings.Index(strings.ToLower(header), marker)
+		if idx < 0 {
+			return ""
+		}
+		rest := header[idx+len(marker):]
+		if end := strings.IndexByte(rest, '"'); end >= 0 {
+			return strings.TrimSpace(rest[:end])
+		}
+		return ""
+	}
+	desc := extractAttr("error_description")
+	errCode := extractAttr("error")
+	if desc != "" && errCode != "" {
+		return errCode + ": " + desc
+	}
+	return firstNonEmpty(desc, errCode)
 }
 
 func parseErrorPayload(raw []byte, status int) (int, string) {

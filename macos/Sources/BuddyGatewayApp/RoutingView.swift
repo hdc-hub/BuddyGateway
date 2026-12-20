@@ -75,7 +75,7 @@ struct RoutingView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("模型路由（按渠道独立）")
                         .font(.title2.weight(.semibold))
-                    Text("两个渠道各有独立 API 与独立模型列表；仅展示可用模型，媒体/不可用项单独折叠。")
+                    Text("三个渠道各有独立 API 与独立模型列表；仅展示可用模型，媒体/不可用项单独折叠。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -86,7 +86,7 @@ struct RoutingView: View {
                     Text("QwenWork").tag("qwenwork")
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 230)
+                .frame(width: 280)
             }
 
             // Channel API bar

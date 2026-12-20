@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"buddy-gateway/internal/config"
@@ -293,9 +294,44 @@ func (h *Handler) HandleAnthropicCountTokens(w http.ResponseWriter, r *http.Requ
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "failed to read body")
 		return
 	}
-	// Fast conservative UTF-8 character/byte estimate (~3.5 chars per token for mixed English/Chinese).
-	runes := utf8.RuneCount(raw)
-	est := max(1, runes/3)
+	var req struct {
+		System   any              `json:"system"`
+		Messages []map[string]any `json:"messages"`
+		Tools    []any            `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		est := max(1, utf8.RuneCount(raw)/4)
+		writeJSON(w, http.StatusOK, map[string]any{"input_tokens": est})
+		return
+	}
+	var asciiChars, nonASCIIChars int
+	addText := func(s string) {
+		for _, ch := range s {
+			if ch <= unicode.MaxASCII {
+				asciiChars++
+			} else {
+				nonASCIIChars++
+			}
+		}
+	}
+	addText(extractAnthropicSystem(req.System))
+	for _, m := range anthropicToChatMessages(nil, req.Messages) {
+		switch c := m["content"].(type) {
+		case string:
+			addText(c)
+		default:
+			if b, err := json.Marshal(c); err == nil {
+				addText(string(b))
+			}
+		}
+	}
+	if len(req.Tools) > 0 {
+		if b, err := json.Marshal(req.Tools); err == nil {
+			addText(string(b))
+		}
+	}
+	// ~4 ASCII chars/token, ~1.5 CJK chars/token (nonASCII*2/3).
+	est := max(1, (asciiChars+3)/4+(nonASCIIChars*2+2)/3)
 	writeJSON(w, http.StatusOK, map[string]any{"input_tokens": est})
 }
 

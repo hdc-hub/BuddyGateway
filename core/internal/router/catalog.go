@@ -10,11 +10,9 @@ import (
 
 // staticExcluded matches upstream catalog entries that are NOT usable as chat
 // models: internal completion/rewrite models, tiny local models, legacy aliases,
-// vendor alias placeholders, and tiers this account type cannot call at all
-// (gpt-5.6 returns 11158 for personal_free_user). Requests to these return
-// 11102/11158 or aren't chat.
+// and vendor alias placeholders. Requests to these return 11102 or aren't chat.
 var staticExcluded = regexp.MustCompile(
-	`(?i)^(codewise-|completion-|.*-taco-completion$|hunyuan-3b$|hunyuan-7b|wb-lite$|auto$|default$|default-model$|default-1\.[0-9]+$|quick-answer$|gpt-5\.6-.*$)`,
+	`(?i)^(codewise-|completion-|.*-taco-completion$|hunyuan-3b$|hunyuan-7b|wb-lite$|auto$|default$|default-model$|default-1\.[0-9]+$|quick-answer$)`,
 )
 
 // IsStaticExcluded reports whether a catalog model is unusable as a chat model.
@@ -22,29 +20,12 @@ func IsStaticExcluded(id string) bool {
 	return staticExcluded.MatchString(strings.TrimSpace(id))
 }
 
-// codebuddyAllowlist pins the WorkBuddy AI (international) channel to its two
-// free chat models. Everything else on that channel is paid or rejected for
-// this account type (e.g. gpt-5.6 returns 11158), so it is excluded from the
-// chat catalog entirely. Media models are unaffected.
-var codebuddyAllowlist = map[string]bool{
-	"hy4flash-free":       true,
-	"deepseek-v4.1-flash": true,
-}
-
-// IsExcludedForProduct reports whether a model is excluded on a channel: the
-// global static rules, or the WorkBuddy AI chat allowlist.
-func IsExcludedForProduct(product string, m config.ModelInfo) bool {
-	if IsStaticExcluded(m.ID) {
-		return true
-	}
+// IsExcludedForProduct reports whether a model is excluded on a channel.
+func IsExcludedForProduct(_ string, m config.ModelInfo) bool {
 	if IsMediaModel(m) {
 		return false
 	}
-	if config.NormalizeProduct(product) == config.ProductCodeBuddy &&
-		!codebuddyAllowlist[strings.TrimSpace(m.ID)] {
-		return true
-	}
-	return false
+	return IsStaticExcluded(m.ID)
 }
 
 // IsMediaModel reports whether a model belongs to the folded media group.

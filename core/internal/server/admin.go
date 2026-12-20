@@ -270,7 +270,7 @@ func (a *AdminServer) handleAccountTest(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	started := time.Now()
-	res, err := a.Proxy.Router.Upstream.Chat(ctx, upstream.ChatRequest{
+	res, err := a.Proxy.Router.ChatWithAuthRetry(ctx, upstream.ChatRequest{
 		Account:       acc,
 		Model:         body.Model,
 		Messages:      []map[string]any{{"role": "user", "content": "Reply with just: OK"}},

@@ -2,8 +2,10 @@ package router
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -45,14 +47,18 @@ type Router struct {
 
 	rrMu sync.Mutex
 	rr   map[string]int
+
+	refreshMu    sync.Mutex
+	accountLocks map[string]*sync.Mutex
 }
 
 func New(store *config.Store, authClient *auth.Client, up *upstream.Client) *Router {
 	return &Router{
-		Store:    store,
-		Auth:     authClient,
-		Upstream: up,
-		rr:       map[string]int{},
+		Store:        store,
+		Auth:         authClient,
+		Upstream:     up,
+		rr:           map[string]int{},
+		accountLocks: map[string]*sync.Mutex{},
 	}
 }
 
@@ -96,30 +102,13 @@ func (r *Router) SyncAll(ctx context.Context, force bool) {
 
 // SyncAccount refreshes token (if expiring or forced), fetches model catalog, and updates credits.
 func (r *Router) SyncAccount(ctx context.Context, accountID string, force bool) (config.Account, error) {
-	acc, ok := r.Store.GetAccount(accountID)
-	if !ok {
-		return config.Account{}, fmt.Errorf("account not found: %s", accountID)
+	acc, err := r.refreshAccountToken(ctx, accountID, force)
+	if acc.ID == "" {
+		return config.Account{}, err
 	}
-	now := time.Now()
 	var lastErr string
-
-	if auth.ShouldRefresh(acc, config.DefaultRefreshWindow, now) || (force && acc.RefreshToken != "") {
-		tok, err := r.Auth.Refresh(ctx, acc)
-		if err != nil {
-			lastErr = err.Error()
-		} else {
-			acc.BearerToken = tok.BearerToken
-			if tok.RefreshToken != "" {
-				acc.RefreshToken = tok.RefreshToken
-			}
-			if tok.ExpiresIn > 0 {
-				acc.TokenExpiresAt = time.Now().UnixMilli() + tok.ExpiresIn*1000
-			}
-			if tok.Domain != "" {
-				acc.Domain = tok.Domain
-			}
-			lastErr = ""
-		}
+	if err != nil {
+		lastErr = err.Error()
 	}
 
 	// Fetch models if forced, empty, or stale.
@@ -140,13 +129,20 @@ func (r *Router) SyncAccount(ctx context.Context, accountID string, force bool) 
 	if force || creditsStale {
 		acc.Credits = r.Upstream.FetchCredits(ctx, acc)
 	}
+	if isAuthErrorText(acc.Credits.LastError) && !force && strings.TrimSpace(acc.RefreshToken) != "" && lastErr == "" {
+		if refreshed, rErr := r.ForceRefresh(ctx, acc.ID); rErr == nil && refreshed.BearerToken != "" {
+			acc = refreshed
+			acc.Credits = r.Upstream.FetchCredits(ctx, acc)
+		} else if rErr != nil {
+			lastErr = rErr.Error()
+		}
+	}
+	if lastErr == "" && isAuthErrorText(acc.Credits.LastError) {
+		lastErr = acc.Credits.LastError
+	}
 
 	acc.LastError = lastErr
 	updated, _, err := r.Store.UpdateAccount(acc.ID, func(dst *config.Account) {
-		dst.BearerToken = acc.BearerToken
-		dst.RefreshToken = acc.RefreshToken
-		dst.TokenExpiresAt = acc.TokenExpiresAt
-		dst.Domain = acc.Domain
 		dst.Models = acc.Models
 		dst.ModelsSource = acc.ModelsSource
 		dst.ModelsUpdatedAt = acc.ModelsUpdatedAt
@@ -494,7 +490,7 @@ func (r *Router) MergedModels(filterProduct string) []MergedModel {
 		}
 
 		override := cfg.RouteOverrides[id]
-		if override == config.ProductWorkBuddy || override == config.ProductCodeBuddy {
+		if override == config.ProductWorkBuddy || override == config.ProductCodeBuddy || override == config.ProductQwenWork {
 			if _, ok := e.byProduct[override]; ok {
 				selected = override
 			}
@@ -544,17 +540,46 @@ func (r *Router) MergedModels(filterProduct string) []MergedModel {
 	return out
 }
 
-func (r *Router) ensureFreshToken(ctx context.Context, acc config.Account) config.Account {
-	if !auth.ShouldRefresh(acc, config.DefaultRefreshWindow, time.Now()) {
-		return acc
+func (r *Router) lockAccountRefresh(accountID string) func() {
+	r.refreshMu.Lock()
+	if r.accountLocks == nil {
+		r.accountLocks = map[string]*sync.Mutex{}
 	}
-	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	mu, ok := r.accountLocks[accountID]
+	if !ok {
+		mu = &sync.Mutex{}
+		r.accountLocks[accountID] = mu
+	}
+	r.refreshMu.Unlock()
+
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (r *Router) refreshAccountToken(ctx context.Context, accountID string, force bool) (config.Account, error) {
+	unlock := r.lockAccountRefresh(accountID)
+	defer unlock()
+
+	acc, ok := r.Store.GetAccount(accountID)
+	if !ok {
+		return config.Account{}, fmt.Errorf("account not found: %s", accountID)
+	}
+	needs := auth.ShouldRefresh(acc, config.DefaultRefreshWindow, time.Now()) ||
+		(force && strings.TrimSpace(acc.RefreshToken) != "")
+	if !needs {
+		return acc, nil
+	}
+
+	// Decouple from caller cancellation so an in-flight refresh-token rotation
+	// cannot be aborted mid-response and lose the newly issued refresh token.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 	defer cancel()
-	tok, err := r.Auth.Refresh(cctx, acc)
+	tok, err := r.Auth.Refresh(rctx, acc)
 	if err != nil {
-		return acc
+		return acc, err
 	}
-	updated, ok, _ := r.Store.UpdateAccount(acc.ID, func(a *config.Account) {
+
+	updated, ok, saveErr := r.Store.UpdateAccount(acc.ID, func(a *config.Account) {
 		a.BearerToken = tok.BearerToken
 		if tok.RefreshToken != "" {
 			a.RefreshToken = tok.RefreshToken
@@ -562,12 +587,96 @@ func (r *Router) ensureFreshToken(ctx context.Context, acc config.Account) confi
 		if tok.ExpiresIn > 0 {
 			a.TokenExpiresAt = time.Now().UnixMilli() + tok.ExpiresIn*1000
 		}
+		if tok.Domain != "" {
+			a.Domain = tok.Domain
+		}
 		a.LastError = ""
 	})
-	if ok {
-		return updated
+	if saveErr != nil {
+		return acc, saveErr
 	}
-	return acc
+	if ok {
+		return updated, nil
+	}
+	return acc, nil
+}
+
+// ForceRefresh attempts an immediate token refresh for accountID and records
+// any failure in LastError so the UI can surface re-login prompts.
+func (r *Router) ForceRefresh(ctx context.Context, accountID string) (config.Account, error) {
+	acc, err := r.refreshAccountToken(ctx, accountID, true)
+	if err != nil && accountID != "" {
+		r.MarkAuthError(accountID, err.Error())
+	}
+	return acc, err
+}
+
+// MarkAuthError records an authentication failure on an account.
+func (r *Router) MarkAuthError(accountID, errMsg string) {
+	if strings.TrimSpace(accountID) == "" || strings.TrimSpace(errMsg) == "" {
+		return
+	}
+	_, _, _ = r.Store.UpdateAccount(accountID, func(a *config.Account) {
+		a.LastError = errMsg
+	})
+}
+
+// ChatWithAuthRetry executes a chat request and, if upstream rejects with HTTP 401
+// before any stream output, tries a single forced token refresh and retry.
+// If refresh or retry still fails with 401, LastError is persisted on the account.
+func (r *Router) ChatWithAuthRetry(ctx context.Context, req upstream.ChatRequest, onEvent func(upstream.StreamEvent)) (upstream.ChatResult, error) {
+	res, err := r.Upstream.Chat(ctx, req, onEvent)
+	if err == nil {
+		return res, nil
+	}
+	var ue *upstream.UpstreamError
+	if !errors.As(err, &ue) || ue.Status != http.StatusUnauthorized {
+		return res, err
+	}
+	if strings.TrimSpace(req.Account.RefreshToken) == "" {
+		r.MarkAuthError(req.Account.ID, err.Error())
+		return res, err
+	}
+	refreshed, rErr := r.ForceRefresh(ctx, req.Account.ID)
+	if rErr != nil || refreshed.BearerToken == "" || refreshed.BearerToken == req.Account.BearerToken {
+		if rErr == nil {
+			r.MarkAuthError(req.Account.ID, err.Error())
+		}
+		return res, err
+	}
+	retryReq := req
+	retryReq.Account = refreshed
+	res2, err2 := r.Upstream.Chat(ctx, retryReq, onEvent)
+	if err2 != nil {
+		var ue2 *upstream.UpstreamError
+		if errors.As(err2, &ue2) && ue2.Status == http.StatusUnauthorized {
+			r.MarkAuthError(req.Account.ID, err2.Error())
+		}
+	}
+	return res2, err2
+}
+
+func isAuthErrorText(msg string) bool {
+	s := strings.ToLower(strings.TrimSpace(msg))
+	if s == "" {
+		return false
+	}
+	return strings.Contains(s, "http 401") ||
+		strings.Contains(s, "(401)") ||
+		strings.Contains(s, "invalid_token") ||
+		strings.Contains(s, "revoked") ||
+		strings.Contains(s, "authorization required")
+}
+
+func (r *Router) ensureFreshToken(ctx context.Context, acc config.Account) config.Account {
+	if !auth.ShouldRefresh(acc, config.DefaultRefreshWindow, time.Now()) {
+		return acc
+	}
+	updated, err := r.refreshAccountToken(ctx, acc.ID, false)
+	if err != nil {
+		return acc
+	}
+	return updated
 }
 
 func (r *Router) pickRR(key string, pool []config.Account) config.Account {

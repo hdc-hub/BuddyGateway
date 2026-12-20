@@ -377,6 +377,12 @@ final class AppState: ObservableObject {
         do {
             let res: AccountTestResponse = try await ipc.request(method: "POST", path: "/admin/accounts/\(accountId)/test", body: body, timeoutSec: 50)
             testResults[key] = res
+            if !res.ok {
+                let errLower = (res.error ?? "").lowercased()
+                if errLower.contains("401") || errLower.contains("revoked") || errLower.contains("invalid_token") {
+                    await refreshAll()
+                }
+            }
         } catch {
             testResults[key] = AccountTestResponse(ok: false, latencyMs: nil, firstTokenMs: nil, reply: nil, error: error.localizedDescription)
         }

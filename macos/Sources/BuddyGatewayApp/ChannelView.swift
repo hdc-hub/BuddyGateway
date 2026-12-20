@@ -253,9 +253,13 @@ struct ChannelView: View {
 
     /// A revoked/expired login cannot be fixed by "刷新"; it needs a fresh OAuth.
     private func needsRelogin(_ acc: AccountInfo) -> Bool {
-        guard let err = acc.lastError?.lowercased(), !err.isEmpty else { return false }
-        return err.contains("refresh token") || err.contains("invalid_grant") ||
-            err.contains("http 401") || err.contains("(401)")
+        let combined = ((acc.lastError ?? "") + " " + (acc.credits.lastError ?? "")).lowercased()
+        guard !combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        return combined.contains("refresh token") || combined.contains("token refresh failed") ||
+            combined.contains("invalid_grant") || combined.contains("invalid_token") ||
+            combined.contains("revoked") || combined.contains("session not active") ||
+            combined.contains("http 401") || combined.contains("(401)") ||
+            combined.contains("authorization required")
     }
 
     private func accountDotColor(_ acc: AccountInfo) -> Color {

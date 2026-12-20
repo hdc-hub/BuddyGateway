@@ -78,9 +78,13 @@ struct BuddyGatewayApp: App {
         // A revoked login makes every request fail even though the core itself is
         // running, so surface it in the menu bar instead of showing green.
         return !state.accounts.contains { acc in
-            guard acc.enabled, let err = acc.lastError?.lowercased(), !err.isEmpty else { return false }
-            return err.contains("refresh token") || err.contains("invalid_grant") ||
-                err.contains("http 401") || err.contains("(401)")
+            guard acc.enabled else { return false }
+            let combined = ((acc.lastError ?? "") + " " + (acc.credits.lastError ?? "")).lowercased()
+            return combined.contains("refresh token") || combined.contains("token refresh failed") ||
+                combined.contains("invalid_grant") || combined.contains("invalid_token") ||
+                combined.contains("revoked") || combined.contains("session not active") ||
+                combined.contains("http 401") || combined.contains("(401)") ||
+                combined.contains("authorization required")
         }
     }
 

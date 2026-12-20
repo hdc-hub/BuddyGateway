@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"buddy-gateway/internal/config"
 )
@@ -208,5 +209,64 @@ func TestQwenResolveTierMapsAliases(t *testing.T) {
 		if got := qwenResolveTier(in); got != want {
 			t.Errorf("qwenResolveTier(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestQwenReadStreamToolCallsDeltaAndOrder(t *testing.T) {
+	wrap := func(inner string) string {
+		b, _ := json.Marshal(map[string]any{"body": inner})
+		return "data: " + string(b) + "\n\n"
+	}
+	sse := strings.Join([]string{
+		wrap(`{"id":"q1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"read","arguments":"{\"path\":"}}]}}]}`),
+		wrap(`{"id":"q1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.go\"}"}}]}}]}`),
+		wrap(`{"id":"q1","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_b","function":{"name":"write","arguments":"{\"ok\":true}"}}]}}]}`),
+		wrap(`{"id":"q1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}}`),
+		"data: [DONE]\n\n",
+	}, "")
+
+	var events []StreamEvent
+	c := &Client{}
+	res, err := c.qwenReadStream(strings.NewReader(sse), "qwen4-max", time.Now(), func(ev StreamEvent) {
+		events = append(events, ev)
+	})
+	if err != nil {
+		t.Fatalf("qwenReadStream failed: %v", err)
+	}
+	if len(res.ToolCalls) != 2 {
+		t.Fatalf("expected 2 tool calls, got %d", len(res.ToolCalls))
+	}
+	if res.ToolCalls[0].ID != "call_a" || res.ToolCalls[0].Name != "read" || res.ToolCalls[0].Arguments != `{"path":"a.go"}` {
+		t.Fatalf("unexpected tool 0: %+v", res.ToolCalls[0])
+	}
+	if res.ToolCalls[1].ID != "call_b" || res.ToolCalls[1].Name != "write" || res.ToolCalls[1].Arguments != `{"ok":true}` {
+		t.Fatalf("unexpected tool 1: %+v", res.ToolCalls[1])
+	}
+
+	var gotArgs strings.Builder
+	var gotNames []string
+	var sawFinish bool
+	for _, ev := range events {
+		if ev.Type == "tool_delta" && ev.ToolIndex == 0 {
+			if ev.ToolName != "" {
+				gotNames = append(gotNames, ev.ToolName)
+			}
+			gotArgs.WriteString(ev.ToolArgsDelta)
+		}
+		if ev.Type == "finish" {
+			sawFinish = true
+			if ev.FinishReason != "tool_calls" || ev.Usage == nil || ev.Usage.TotalTokens != 20 {
+				t.Fatalf("unexpected finish event: %+v", ev)
+			}
+		}
+	}
+	if len(gotNames) != 1 || gotNames[0] != "read" {
+		t.Fatalf("expected single tool name delta 'read', got %v", gotNames)
+	}
+	if gotArgs.String() != `{"path":"a.go"}` {
+		t.Fatalf("expected incremental tool args without duplication, got %q", gotArgs.String())
+	}
+	if !sawFinish {
+		t.Fatal("expected finish event")
 	}
 }

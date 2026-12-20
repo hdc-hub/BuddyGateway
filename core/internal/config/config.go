@@ -49,11 +49,12 @@ func NormalizeProduct(p string) string {
 
 // IsKnownProduct reports whether p maps to a supported channel.
 func IsKnownProduct(p string) bool {
-	switch NormalizeProduct(p) {
-	case ProductWorkBuddy, ProductCodeBuddy, ProductQwenWork:
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "workbuddy", "wb", "codebuddy", "cb", "workbuddy-ai", "workbuddy_ai", "qwenwork", "qw":
 		return true
+	default:
+		return false
 	}
-	return false
 }
 
 // ProductLabel is the human readable channel name shown in the UI.
@@ -335,51 +336,64 @@ func (s *Store) load() error {
 	// Load or initialize config.json
 	if raw, err := os.ReadFile(s.configPath); err == nil {
 		cfg := DefaultConfig()
-		if err := json.Unmarshal(raw, &cfg); err == nil {
-			if cfg.Host == "" {
-				cfg.Host = DefaultHost
-			}
-			if cfg.Port <= 0 || cfg.Port > 65535 {
-				cfg.Port = DefaultPort
-			}
-			if strings.TrimSpace(cfg.WorkBuddyAPIKey) == "" {
-				cfg.WorkBuddyAPIKey = NewChannelAPIKey("wb")
-			}
-			if strings.TrimSpace(cfg.WorkBuddyAIAPIKey) == "" {
-				cfg.WorkBuddyAIAPIKey = NewChannelAPIKey("ai")
-			}
-			if strings.TrimSpace(cfg.QwenWorkAPIKey) == "" {
-				cfg.QwenWorkAPIKey = NewChannelAPIKey("qw")
-			}
-			if cfg.RouteOverrides == nil {
-				cfg.RouteOverrides = map[string]string{}
-			}
-			s.cfg = cfg
-		} else {
-			s.cfg = DefaultConfig()
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return fmt.Errorf("parse %s: %w", s.configPath, err)
 		}
-		// Persist upgraded dual-key config.
-		_ = atomicWriteJSON(s.configPath, s.cfg)
-	} else {
+		upgraded := false
+		if cfg.Host == "" {
+			cfg.Host = DefaultHost
+			upgraded = true
+		}
+		if cfg.Port <= 0 || cfg.Port > 65535 {
+			cfg.Port = DefaultPort
+			upgraded = true
+		}
+		if strings.TrimSpace(cfg.WorkBuddyAPIKey) == "" {
+			cfg.WorkBuddyAPIKey = NewChannelAPIKey("wb")
+			upgraded = true
+		}
+		if strings.TrimSpace(cfg.WorkBuddyAIAPIKey) == "" {
+			cfg.WorkBuddyAIAPIKey = NewChannelAPIKey("ai")
+			upgraded = true
+		}
+		if strings.TrimSpace(cfg.QwenWorkAPIKey) == "" {
+			cfg.QwenWorkAPIKey = NewChannelAPIKey("qw")
+			upgraded = true
+		}
+		if cfg.RouteOverrides == nil {
+			cfg.RouteOverrides = map[string]string{}
+			upgraded = true
+		}
+		s.cfg = cfg
+		if upgraded {
+			// Persist missing keys/defaults after a schema upgrade.
+			_ = atomicWriteJSON(s.configPath, s.cfg)
+		}
+	} else if os.IsNotExist(err) {
 		s.cfg = DefaultConfig()
 		if err := atomicWriteJSON(s.configPath, s.cfg); err != nil {
 			return err
 		}
+	} else {
+		return fmt.Errorf("read %s: %w", s.configPath, err)
 	}
 
 	// Load accounts.json
 	if raw, err := os.ReadFile(s.accountsPath); err == nil {
 		var list []Account
-		if err := json.Unmarshal(raw, &list); err == nil {
-			for i := range list {
-				list[i].Product = NormalizeProduct(list[i].Product)
-				list[i].Site = NormalizeSite(list[i].Site)
-				if list[i].ModelCooldowns == nil {
-					list[i].ModelCooldowns = map[string]int64{}
-				}
-			}
-			s.accounts = list
+		if err := json.Unmarshal(raw, &list); err != nil {
+			return fmt.Errorf("parse %s: %w", s.accountsPath, err)
 		}
+		for i := range list {
+			list[i].Product = NormalizeProduct(list[i].Product)
+			list[i].Site = NormalizeSite(list[i].Site)
+			if list[i].ModelCooldowns == nil {
+				list[i].ModelCooldowns = map[string]int64{}
+			}
+		}
+		s.accounts = list
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("read %s: %w", s.accountsPath, err)
 	}
 	if s.accounts == nil {
 		s.accounts = []Account{}
@@ -388,9 +402,12 @@ func (s *Store) load() error {
 	// Load persisted model probe statuses.
 	if raw, err := os.ReadFile(s.statusPath); err == nil {
 		var st map[string]map[string]ModelStatus
-		if err := json.Unmarshal(raw, &st); err == nil {
-			s.modelStatus = st
+		if err := json.Unmarshal(raw, &st); err != nil {
+			return fmt.Errorf("parse %s: %w", s.statusPath, err)
 		}
+		s.modelStatus = st
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("read %s: %w", s.statusPath, err)
 	}
 	if s.modelStatus == nil {
 		s.modelStatus = map[string]map[string]ModelStatus{}
