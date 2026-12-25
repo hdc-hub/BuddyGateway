@@ -31,8 +31,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let win = NSWindow(contentViewController: hosting)
             win.title = "BuddyGateway"
             win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-            win.setContentSize(NSSize(width: 1060, height: 700))
-            win.minSize = NSSize(width: 920, height: 600)
+            win.setContentSize(NSSize(width: 1120, height: 740))
+            win.minSize = NSSize(width: 940, height: 620)
+            win.titlebarAppearsTransparent = false
+            win.backgroundColor = NSColor.windowBackgroundColor
             win.center()
             win.isReleasedWhenClosed = false
             win.delegate = self
@@ -103,8 +105,6 @@ struct BuddyGatewayApp: App {
     private var isGatewayHealthy: Bool {
         guard state.coreConnected, state.status?.running == true,
               (state.status?.lastError ?? "").isEmpty else { return false }
-        // A revoked login makes every request fail even though the core itself is
-        // running, so surface it in the menu bar instead of showing green.
         return !state.accounts.contains { acc in
             acc.enabled && acc.needsRelogin
         }
@@ -168,91 +168,121 @@ struct MenuBarContentView: View {
     @EnvironmentObject var state: AppState
     let openMain: () -> Void
 
+    private var needsAttentionAccounts: [AccountInfo] {
+        state.accounts.filter { $0.enabled && ($0.needsRelogin || $0.isExhausted) }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Circle()
-                    .fill((state.status?.running == true) ? Color.green : Color.orange)
-                    .frame(width: 9, height: 9)
-                Text((state.status?.running == true) ? "代理运行中" : "代理已停止")
-                    .font(.headline)
+                BGRunPill(
+                    running: state.status?.running == true,
+                    coreConnected: state.coreConnected
+                )
                 Spacer()
                 if let mem = state.status?.memoryMB {
                     Text(String(format: "%.0f MB", mem))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(BGTheme.textTertiary)
                 }
             }
 
             if let addr = state.status?.address, !addr.isEmpty {
-                Text("http://\(addr)")
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Image(systemName: "briefcase.fill")
-                        .foregroundStyle(.blue)
-                        .frame(width: 16)
-                    Text("WorkBuddy")
+                    Text("http://\(addr)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(BGTheme.textSecondary)
                     Spacer()
-                    Text("\(state.status?.workbuddyAccounts ?? 0) 账号 · \(state.status?.workbuddyModels ?? 0) 模型")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Image(systemName: "chevron.left.forwardslash.chevron.right")
-                        .foregroundStyle(.purple)
-                        .frame(width: 16)
-                    Text("WorkBuddy AI")
-                    Spacer()
-                    Text("\(state.status?.codebuddyAccounts ?? 0) 账号 · \(state.status?.codebuddyModels ?? 0) 模型")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Image(systemName: "sparkles")
-                        .foregroundStyle(.mint)
-                        .frame(width: 16)
-                    Text("QwenWork")
-                    Spacer()
-                    Text("\(state.status?.qwenworkAccounts ?? 0) 账号 · \(state.status?.qwenworkModels ?? 0) 模型")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    BGCopyButton(text: "http://\(addr)")
                 }
             }
-            .font(.subheadline)
 
-            Divider()
+            if !needsAttentionAccounts.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(BGTheme.danger)
+                    Text("\(needsAttentionAccounts.count) 个账号需重登或已耗尽")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(BGTheme.danger)
+                    Spacer()
+                    Button("去处理") {
+                        state.selectTab(.overview)
+                        openMain()
+                    }
+                    .buttonStyle(BGButtonStyle(variant: .danger, size: .xs))
+                }
+                .padding(8)
+                .background(BGTheme.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            VStack(spacing: 7) {
+                channelRow(
+                    product: "workbuddy",
+                    title: "WorkBuddy",
+                    accounts: state.status?.workbuddyAccounts ?? 0,
+                    models: state.status?.workbuddyModels ?? 0
+                )
+                channelRow(
+                    product: "codebuddy",
+                    title: "WorkBuddy AI",
+                    accounts: state.status?.codebuddyAccounts ?? 0,
+                    models: state.status?.codebuddyModels ?? 0
+                )
+                channelRow(
+                    product: "qwenwork",
+                    title: "QwenWork",
+                    accounts: state.status?.qwenworkAccounts ?? 0,
+                    models: state.status?.qwenworkModels ?? 0
+                )
+            }
+            .padding(10)
+            .background(BGTheme.surfaceSunken, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
             HStack(spacing: 8) {
                 Button("打开主窗口") {
                     openMain()
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(BGButtonStyle(variant: .primary, size: .sm))
 
                 Button((state.status?.running == true) ? "停止" : "启动") {
                     Task { await state.toggleProxy() }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(BGButtonStyle(variant: .outline, size: .sm))
 
                 Spacer()
 
                 Button("退出") {
                     NSApp.terminate(nil)
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .font(.caption)
+                .buttonStyle(BGButtonStyle(variant: .ghost, size: .sm))
             }
         }
         .padding(14)
-        .frame(width: 280)
+        .frame(width: 296)
+        .background(BGTheme.surface)
+        .onAppear {
+            Task {
+                await state.fetchStatus(force: false)
+                await state.fetchAccounts(force: false)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func channelRow(product: String, title: String, accounts: Int, models: Int) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: BGTheme.channelIcon(product))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(BGTheme.channelColor(product))
+                .frame(width: 16)
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(BGTheme.textPrimary)
+            Spacer()
+            Text("\(accounts) 账号 · \(models) 模型")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(BGTheme.textSecondary)
+        }
     }
 }
