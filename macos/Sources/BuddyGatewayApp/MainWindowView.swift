@@ -48,6 +48,7 @@ struct MainWindowView: View {
 
                 List(selection: $state.selectedTab) {
                     Section("账号与模型") {
+                        sidebarRow(.overview, count: nil, active: false, accent: .green)
                         sidebarRow(.workbuddy, count: state.status?.workbuddyModels ?? 0, active: (state.status?.workbuddyAccounts ?? 0) > 0, accent: .blue)
                         sidebarRow(.codebuddy, count: state.status?.codebuddyModels ?? 0, active: (state.status?.codebuddyAccounts ?? 0) > 0, accent: .purple)
                         sidebarRow(.qwenwork, count: state.status?.qwenworkModels ?? 0, active: (state.status?.qwenworkAccounts ?? 0) > 0, accent: .mint)
@@ -72,7 +73,7 @@ struct MainWindowView: View {
                     .help("按约束不在 ~/Library/LaunchAgents 写入任何文件；此开关只把偏好保存在工作目录内")
                     Spacer()
                     Button {
-                        Task { await state.refreshAll() }
+                        Task { await state.refreshAll(manual: true) }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(.caption)
@@ -88,6 +89,8 @@ struct MainWindowView: View {
             ZStack(alignment: .bottom) {
                 Group {
                     switch state.selectedTab {
+                    case .overview:
+                        ChannelView(product: "workbuddy")
                     case .workbuddy:
                         ChannelView(product: "workbuddy")
                     case .codebuddy:
@@ -120,6 +123,9 @@ struct MainWindowView: View {
                 }
             }
             .animation(.easeInOut(duration: 0.2), value: state.bannerMessage)
+            .onChange(of: state.selectedTab) { _, newTab in
+                state.onTabChanged(newTab)
+            }
         }
     }
 

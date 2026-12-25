@@ -40,12 +40,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         mainWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        AppState.shared.setWindowVisible(true)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        if (notification.object as? NSWindow) === mainWindow {
+            Task { @MainActor in
+                AppState.shared.setWindowVisible(true)
+            }
+        }
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        if (notification.object as? NSWindow) === mainWindow {
+            Task { @MainActor in
+                AppState.shared.setWindowVisible(true)
+            }
+        }
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        if (notification.object as? NSWindow) === mainWindow {
+            Task { @MainActor in
+                AppState.shared.setWindowVisible(false)
+            }
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
         if (notification.object as? NSWindow) === mainWindow {
             // Keep running quietly in the menu bar.
             NSApp.setActivationPolicy(.accessory)
+            Task { @MainActor in
+                AppState.shared.setWindowVisible(false)
+            }
         }
     }
 
@@ -78,13 +106,7 @@ struct BuddyGatewayApp: App {
         // A revoked login makes every request fail even though the core itself is
         // running, so surface it in the menu bar instead of showing green.
         return !state.accounts.contains { acc in
-            guard acc.enabled else { return false }
-            let combined = ((acc.lastError ?? "") + " " + (acc.credits.lastError ?? "")).lowercased()
-            return combined.contains("refresh token") || combined.contains("token refresh failed") ||
-                combined.contains("invalid_grant") || combined.contains("invalid_token") ||
-                combined.contains("revoked") || combined.contains("session not active") ||
-                combined.contains("http 401") || combined.contains("(401)") ||
-                combined.contains("authorization required")
+            acc.enabled && acc.needsRelogin
         }
     }
 

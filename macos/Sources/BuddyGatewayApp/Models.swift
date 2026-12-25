@@ -13,7 +13,7 @@ struct GatewayConfig: Codable, Equatable {
     var apiKey: String?
 }
 
-struct GatewayStatus: Codable {
+struct GatewayStatus: Codable, Equatable {
     var running: Bool
     var address: String
     var lastError: String?
@@ -37,6 +37,42 @@ struct GatewayStatus: Codable {
     var qwenworkExcluded: Int?
     var mergedModels: Int
     var config: GatewayConfig
+
+    static func == (lhs: GatewayStatus, rhs: GatewayStatus) -> Bool {
+        lhs.running == rhs.running &&
+        lhs.address == rhs.address &&
+        lhs.lastError == rhs.lastError &&
+        (lhs.uptimeSeconds / 60) == (rhs.uptimeSeconds / 60) &&
+        Int(lhs.memoryMB.rounded()) == Int(rhs.memoryMB.rounded()) &&
+        lhs.totalRequests == rhs.totalRequests &&
+        lhs.successRequests == rhs.successRequests &&
+        lhs.totalPromptTokens == rhs.totalPromptTokens &&
+        lhs.totalOutputTokens == rhs.totalOutputTokens &&
+        lhs.workbuddyAccounts == rhs.workbuddyAccounts &&
+        lhs.codebuddyAccounts == rhs.codebuddyAccounts &&
+        lhs.qwenworkAccounts == rhs.qwenworkAccounts &&
+        lhs.workbuddyModels == rhs.workbuddyModels &&
+        lhs.codebuddyModels == rhs.codebuddyModels &&
+        lhs.qwenworkModels == rhs.qwenworkModels &&
+        lhs.workbuddyMedia == rhs.workbuddyMedia &&
+        lhs.codebuddyMedia == rhs.codebuddyMedia &&
+        lhs.qwenworkMedia == rhs.qwenworkMedia &&
+        lhs.workbuddyExcluded == rhs.workbuddyExcluded &&
+        lhs.codebuddyExcluded == rhs.codebuddyExcluded &&
+        lhs.qwenworkExcluded == rhs.qwenworkExcluded &&
+        lhs.mergedModels == rhs.mergedModels &&
+        lhs.config == rhs.config
+    }
+
+    var formattedUptime: String {
+        let s = max(0, uptimeSeconds)
+        let days = s / 86400
+        let hours = (s % 86400) / 3600
+        let mins = (s % 3600) / 60
+        if days > 0 { return "\(days) 天 \(hours) 小时" }
+        if hours > 0 { return "\(hours) 小时 \(mins) 分" }
+        return "\(max(1, mins)) 分钟"
+    }
 }
 
 struct ModelInfo: Codable, Identifiable, Hashable {
@@ -116,7 +152,7 @@ struct ModelView: Codable, Identifiable, Hashable {
     }
 }
 
-struct ChannelModels: Codable {
+struct ChannelModels: Codable, Equatable {
     var product: String
     var chat: [ModelView]
     var media: [ModelView]
@@ -127,14 +163,14 @@ struct ChannelModels: Codable {
     var staticExcludedCount: Int
 }
 
-struct ChannelModelsResponse: Codable {
+struct ChannelModelsResponse: Codable, Equatable {
     var workbuddy: ChannelModels
     var workbuddyAi: ChannelModels
     var qwenwork: ChannelModels
     var probeStatuses: [String: [String: ModelStatus]]?
 }
 
-struct ModelStatus: Codable {
+struct ModelStatus: Codable, Equatable {
     var available: Bool
     var reason: String?
     var checkedAt: Int64?
@@ -178,7 +214,7 @@ struct CreditsSnapshot: Codable, Equatable {
     }
 }
 
-struct AccountInfo: Codable, Identifiable {
+struct AccountInfo: Codable, Identifiable, Equatable {
     var id: String
     var label: String
     var product: String
@@ -213,6 +249,48 @@ struct AccountInfo: Codable, Identifiable {
         if hours >= 1 { return "\(hours) 小时" }
         return "\(max(1, Int(remSec / 60))) 分钟"
     }
+
+    var needsRelogin: Bool {
+        let combined = ((lastError ?? "") + " " + (credits.lastError ?? "")).lowercased()
+        guard !combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        return combined.contains("refresh token")
+            || combined.contains("token refresh failed")
+            || combined.contains("invalid_grant")
+            || combined.contains("invalid_token")
+            || combined.contains("revoked")
+            || combined.contains("session not active")
+            || combined.contains("http 401")
+            || combined.contains("(401)")
+            || combined.contains("authorization required")
+    }
+
+    var isExhausted: Bool {
+        guard let rem = credits.remaining else { return false }
+        return rem <= 0 && credits.unlimited != true
+    }
+
+    var tokenExpiringSoon: Bool {
+        guard tokenExpiresAt > 0 else { return false }
+        let remSec = Double(tokenExpiresAt) / 1000.0 - Date().timeIntervalSince1970
+        return remSec > 0 && remSec < 24 * 3600
+    }
+
+    var creditRatio: Double? {
+        guard credits.unlimited != true,
+              let rem = credits.remaining,
+              let tot = credits.total,
+              tot > 0 else { return nil }
+        return min(max(rem / tot, 0), 1)
+    }
+
+    var avatarInitials: String {
+        let raw = [label, userName, email, userId]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? "U"
+        let chars = Array(raw.filter { !$0.isWhitespace })
+        if chars.isEmpty { return "U" }
+        return String(chars.prefix(2)).uppercased()
+    }
 }
 
 struct AccountsResponse: Codable {
@@ -234,7 +312,7 @@ struct OAuthPollResponse: Codable {
     var account: AccountInfo?
 }
 
-struct AccountTestResponse: Codable {
+struct AccountTestResponse: Codable, Equatable {
     var ok: Bool
     var latencyMs: Int64?
     var firstTokenMs: Int64?
@@ -242,7 +320,7 @@ struct AccountTestResponse: Codable {
     var error: String?
 }
 
-struct LogEntry: Codable, Identifiable {
+struct LogEntry: Codable, Identifiable, Equatable {
     var id: String
     var timestamp: Int64
     var protocolName: String
