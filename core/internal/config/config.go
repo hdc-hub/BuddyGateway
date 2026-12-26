@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -430,6 +431,13 @@ func (s *Store) ModelStatuses() map[string]map[string]ModelStatus {
 	return out
 }
 
+// ModelStatusFor avoids copying the entire probe history for a single route.
+func (s *Store) ModelStatusFor(accountID, modelID string) ModelStatus {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.modelStatus[accountID][modelID]
+}
+
 // SetModelStatus persists one probe result.
 func (s *Store) SetModelStatus(accountID, modelID string, st ModelStatus) error {
 	s.mu.Lock()
@@ -560,9 +568,14 @@ func (s *Store) UpdateAccount(id string, fn func(*Account)) (Account, bool, erro
 		if s.accounts[i].ID == id {
 			next := cloneAccount(s.accounts[i])
 			fn(&next)
+			if reflect.DeepEqual(next, s.accounts[i]) {
+				return cloneAccount(next), true, nil
+			}
 			next.UpdatedAt = time.Now().UnixMilli()
+			previous := s.accounts[i]
 			s.accounts[i] = next
 			if err := atomicWriteJSON(s.accountsPath, s.accounts); err != nil {
+				s.accounts[i] = previous
 				return Account{}, true, err
 			}
 			return cloneAccount(next), true, nil

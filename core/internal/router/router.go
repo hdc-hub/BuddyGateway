@@ -126,6 +126,10 @@ func (r *Router) SyncAccount(ctx context.Context, accountID string, force bool) 
 
 	// Fetch credits if forced or stale (> 15m).
 	creditsStale := acc.Credits.UpdatedAt == 0 || time.Since(time.UnixMilli(acc.Credits.UpdatedAt)) > 15*time.Minute
+	if !force && !catalogStale && !creditsStale && err == nil && !isAuthErrorText(acc.Credits.LastError) {
+		// An idle tick must not rewrite the file or erase a previous login error.
+		return acc, nil
+	}
 	if force || creditsStale {
 		acc.Credits = r.Upstream.FetchCredits(ctx, acc)
 	}
@@ -317,48 +321,66 @@ func (r *Router) SelectChannelAccount(ctx context.Context, product, modelID stri
 	product = config.NormalizeProduct(product)
 	_, cleanModel := ParseModelPrefix(modelID)
 
-	accounts := r.Store.Accounts()
-	nowMs := time.Now().UnixMilli()
-	var pool, poolIgnoringModelCooldown []config.Account
-	for _, a := range accounts {
-		if !a.Enabled || a.Product != product || strings.TrimSpace(a.BearerToken) == "" || a.CooldownUntil > nowMs {
-			continue
-		}
-		poolIgnoringModelCooldown = append(poolIgnoringModelCooldown, a)
-		if cleanModel != "" && a.ModelCooldowns[cleanModel] > nowMs {
-			continue
-		}
-		pool = append(pool, a)
-	}
-	// If every account is cooling down for this model, still try one rather than
-	// failing outright; the upstream will return 429 and the caller can back off.
-	if len(pool) == 0 {
-		pool = poolIgnoringModelCooldown
-	}
-	if len(pool) == 0 {
-		return RouteSelection{}, fmt.Errorf("no active %s account logged in", product)
-	}
+	return r.selectEligible(ctx, product, cleanModel, allowMedia, "")
+}
 
-	if cleanModel != "" {
-		found := false
-		for _, a := range pool {
-			if m, ok := findAccountModel(a, cleanModel); ok {
-				if IsExcludedForProduct(product, m) {
+// AlternateAccount excludes the failed account and never crosses a channel.
+func (r *Router) AlternateAccount(ctx context.Context, failed config.Account, model string) (RouteSelection, error) {
+	return r.selectEligible(ctx, failed.Product, model, false, failed.ID)
+}
+
+func (r *Router) selectEligible(ctx context.Context, product, cleanModel string, allowMedia bool, skipID string) (RouteSelection, error) {
+	now := time.Now().UnixMilli()
+	var pool []config.Account
+	active, known := false, false
+	best := -1
+	for _, a := range r.Store.Accounts() {
+		if !a.Enabled || a.Product != product || a.ID == skipID || strings.TrimSpace(a.BearerToken) == "" {
+			continue
+		}
+		active = true
+		rank := 0
+		if cleanModel != "" {
+			m, ok := findAccountModel(a, cleanModel)
+			if !ok || IsExcludedForProduct(product, m) || (IsMediaModel(m) && !allowMedia) {
+				continue
+			}
+			known = true
+			if a.ModelCooldowns[cleanModel] > now || a.ModelCooldowns[m.ID] > now {
+				continue
+			}
+			if !IsMediaModel(m) {
+				status, _ := availability(a, m, r.Store.ModelStatusFor(a.ID, m.ID), now)
+				if status == "unavailable" {
 					continue
 				}
-				if IsMediaModel(m) && !allowMedia {
-					continue
-				}
-				found = true
-				break
+				rank = statusRank(status)
 			}
 		}
-		if !found {
-			return RouteSelection{}, fmt.Errorf("model %q is not available on the %s channel", cleanModel, product)
+		if a.CooldownUntil > now {
+			continue
+		}
+		if rank > best {
+			pool = pool[:0]
+			best = rank
+		}
+		if rank == best {
+			pool = append(pool, a)
 		}
 	}
-
-	chosen := r.pickRR("channel:"+product+":"+cleanModel, pool)
+	if len(pool) == 0 {
+		if active && cleanModel != "" && !known {
+			return RouteSelection{}, fmt.Errorf("model %q is not available on the %s channel", cleanModel, product)
+		}
+		return RouteSelection{}, fmt.Errorf("no active %s account ready for model %q", product, cleanModel)
+	}
+	// An alternate is selected from a smaller pool. Advancing the normal
+	// cursor here would skip the next account on healthy requests.
+	key := "channel:" + product + ":" + strings.ToLower(cleanModel)
+	if skipID != "" {
+		key = "alternate:" + key
+	}
+	chosen := r.pickRR(key, pool)
 	chosen = r.ensureFreshToken(ctx, chosen)
 	return RouteSelection{Account: chosen, UpstreamModel: cleanModel, Product: product}, nil
 }
@@ -425,6 +447,9 @@ func (r *Router) MarkCooldown(accountID, model string, d time.Duration) {
 		if model != "" {
 			if a.ModelCooldowns == nil {
 				a.ModelCooldowns = map[string]int64{}
+			}
+			if m, ok := findAccountModel(*a, model); ok {
+				model = m.ID
 			}
 			a.ModelCooldowns[model] = until
 		} else {
@@ -630,7 +655,7 @@ func (r *Router) ChatWithAuthRetry(ctx context.Context, req upstream.ChatRequest
 		return res, nil
 	}
 	var ue *upstream.UpstreamError
-	if !errors.As(err, &ue) || ue.Status != http.StatusUnauthorized {
+	if ctx.Err() != nil || res.Started || !errors.As(err, &ue) || ue.Status != http.StatusUnauthorized {
 		return res, err
 	}
 	if strings.TrimSpace(req.Account.RefreshToken) == "" {
@@ -696,10 +721,19 @@ func accountHasModel(a config.Account, modelID string) bool {
 }
 
 func findAccountModel(a config.Account, modelID string) (config.ModelInfo, bool) {
-	for _, m := range a.Models {
-		if strings.EqualFold(m.ID, modelID) || strings.EqualFold(m.UpstreamID, modelID) {
-			return m, true
+	// An upstream alias may also be another catalog entry's public ID.
+	var alias *config.ModelInfo
+	for i := range a.Models {
+		m := &a.Models[i]
+		if strings.EqualFold(m.ID, modelID) {
+			return *m, true
 		}
+		if alias == nil && strings.EqualFold(m.UpstreamID, modelID) {
+			alias = m
+		}
+	}
+	if alias != nil {
+		return *alias, true
 	}
 	return config.ModelInfo{}, false
 }

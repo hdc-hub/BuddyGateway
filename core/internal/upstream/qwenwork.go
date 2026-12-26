@@ -245,44 +245,55 @@ func qwenBuildBody(req ChatRequest, model, requestID, sessionID string, reasonin
 
 // qwenEnvelope unwraps the double SSE layer: data:{"body":"<inner JSON>"}.
 func qwenEnvelope(raw string) (map[string]any, bool) {
+	chunk, ok, _ := qwenStreamEnvelope(raw)
+	return chunk, ok
+}
+
+func qwenStreamEnvelope(raw string) (chunk map[string]any, ok, done bool) {
 	raw = strings.TrimSpace(raw)
-	if raw == "" || raw == "[DONE]" {
-		return nil, false
+	if raw == "[DONE]" {
+		return nil, false, true
+	}
+	if raw == "" {
+		return nil, false, false
 	}
 	var value any
 	if err := json.Unmarshal([]byte(raw), &value); err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	for depth := 0; depth < 6; depth++ {
 		m, ok := value.(map[string]any)
 		if !ok {
-			return nil, false
+			return nil, false, false
 		}
 		inner, has := m["body"]
 		if !has {
 			// Reached the real chunk.
 			if len(m) == 0 {
-				return nil, false
+				return nil, false, false
 			}
-			return m, true
+			return m, true, false
 		}
 		switch v := inner.(type) {
 		case string:
-			if strings.TrimSpace(v) == "" || strings.TrimSpace(v) == "[DONE]" {
-				return nil, false
+			if strings.TrimSpace(v) == "[DONE]" {
+				return nil, false, true
+			}
+			if strings.TrimSpace(v) == "" {
+				return nil, false, false
 			}
 			var next any
 			if err := json.Unmarshal([]byte(v), &next); err != nil {
-				return nil, false
+				return nil, false, false
 			}
 			value = next
 		case map[string]any:
 			value = v
 		default:
-			return nil, false
+			return nil, false, false
 		}
 	}
-	return nil, false
+	return nil, false, false
 }
 
 // qwenChat performs one QwenWork inference and streams events to onEvent.
@@ -336,7 +347,9 @@ func (c *Client) qwenChat(ctx context.Context, req ChatRequest, onEvent func(Str
 	httpReq.Header.Set("Cosy-Scene", "qwork")
 	httpReq.Header.Set("Login-Version", "v2")
 
-	resp, err := c.HTTP.Do(httpReq)
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	resp, err := c.HTTP.Do(httpReq.WithContext(streamCtx))
 	if err != nil {
 		if IsClientCanceled(err) || ctx.Err() != nil {
 			return ChatResult{}, fmt.Errorf("%w: %v", ErrClientCanceled, err)
@@ -351,7 +364,7 @@ func (c *Client) qwenChat(ctx context.Context, req ChatRequest, onEvent func(Str
 		return ChatResult{}, &UpstreamError{Status: resp.StatusCode, Code: code, Message: msg}
 	}
 
-	return c.qwenReadStream(resp.Body, model, started, onEvent)
+	return c.qwenReadStream(idleReader{resp.Body, cancel, 3 * time.Minute}, model, started, onEvent)
 }
 
 // qwenReadStream consumes the double-wrapped SSE body and assembles the result.
@@ -364,12 +377,11 @@ func (c *Client) qwenReadStream(body io.Reader, model string, started time.Time,
 	var thinkBuf strings.Builder
 	toolByIndex := map[int]*ToolCall{}
 	var toolOrder []int
-	finished := false
-	firstToken := false
+	done := false
 
 	markFirst := func() {
-		if !firstToken {
-			firstToken = true
+		if !res.Started {
+			res.Started = true
 			res.FirstTokenMs = time.Since(started).Milliseconds()
 		}
 	}
@@ -380,10 +392,11 @@ func (c *Client) qwenReadStream(body io.Reader, model string, started time.Time,
 			continue
 		}
 		raw := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if raw == "[DONE]" {
+		chunk, ok, terminal := qwenStreamEnvelope(raw)
+		if terminal {
+			done = true
 			break
 		}
-		chunk, ok := qwenEnvelope(raw)
 		if !ok {
 			continue
 		}
@@ -446,6 +459,7 @@ func (c *Client) qwenReadStream(body io.Reader, model string, started time.Time,
 						}
 						entry, exists := toolByIndex[idx]
 						if !exists {
+							markFirst()
 							entry = &ToolCall{Index: idx, Type: "function"}
 							toolByIndex[idx] = entry
 							toolOrder = append(toolOrder, idx)
@@ -490,7 +504,7 @@ func (c *Client) qwenReadStream(body io.Reader, model string, started time.Time,
 			}
 			if fr, ok := cm["finish_reason"].(string); ok && fr != "" && fr != "null" {
 				res.FinishReason = fr
-				finished = true
+
 			}
 		}
 	}
@@ -501,6 +515,9 @@ func (c *Client) qwenReadStream(body io.Reader, model string, started time.Time,
 		return res, fmt.Errorf("qwenwork stream read: %w", err)
 	}
 
+	if res.FinishReason == "" && (!done || !res.Started) {
+		return res, ErrIncompleteStream
+	}
 	res.Content = contentBuf.String()
 	res.Reasoning = thinkBuf.String()
 	for _, idx := range toolOrder {
@@ -509,12 +526,9 @@ func (c *Client) qwenReadStream(body io.Reader, model string, started time.Time,
 	if res.FinishReason == "" {
 		if len(res.ToolCalls) > 0 {
 			res.FinishReason = "tool_calls"
-		} else if finished || res.Content != "" || res.Reasoning != "" {
+		} else {
 			res.FinishReason = "stop"
 		}
-	}
-	if !finished && res.Content == "" && res.Reasoning == "" && len(res.ToolCalls) == 0 {
-		return res, fmt.Errorf("qwenwork returned no content")
 	}
 	res.TotalMs = time.Since(started).Milliseconds()
 	if onEvent != nil {

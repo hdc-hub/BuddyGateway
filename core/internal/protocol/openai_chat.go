@@ -183,12 +183,12 @@ func (h *Handler) HandleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !req.Stream {
-		res, err := h.ExecuteChatWithSearch(r.Context(), upReq, enableSearch, nil)
+		res, err := h.ExecuteChatWithSearch(r.Context(), &upReq, enableSearch, nil)
 		if err != nil {
 			st := httpStatusFromError(err)
 			recordLog(h.Logs, LogEntry{
 				Protocol: "openai-chat", Method: r.Method, Path: r.URL.Path,
-				Model: responseModel, Product: sel.Product, AccountLabel: sel.Account.Label, AccountID: sel.Account.ID,
+				Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
 				Status: st, Stream: false, LatencyMs: time.Since(started).Milliseconds(), Error: err.Error(),
 			})
 			writeOpenAIError(w, st, "upstream_error", err.Error())
@@ -220,7 +220,7 @@ func (h *Handler) HandleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		}
 		recordLog(h.Logs, LogEntry{
 			Protocol: "openai-chat", Method: r.Method, Path: r.URL.Path,
-			Model: responseModel, Product: sel.Product, AccountLabel: sel.Account.Label, AccountID: sel.Account.ID,
+			Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
 			Status: http.StatusOK, Stream: false,
 			FirstTokenMs: res.FirstTokenMs, LatencyMs: time.Since(started).Milliseconds(),
 			PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens,
@@ -262,7 +262,7 @@ func (h *Handler) HandleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	res, err := h.ExecuteChatWithSearch(r.Context(), upReq, enableSearch, func(ev upstream.StreamEvent) {
+	res, err := h.ExecuteChatWithSearch(r.Context(), &upReq, enableSearch, func(ev upstream.StreamEvent) {
 		switch ev.Type {
 		case "thinking":
 			ensureStream()
@@ -325,7 +325,7 @@ func (h *Handler) HandleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		st := httpStatusFromError(err)
 		recordLog(h.Logs, LogEntry{
 			Protocol: "openai-chat", Method: r.Method, Path: r.URL.Path,
-			Model: responseModel, Product: sel.Product, AccountLabel: sel.Account.Label, AccountID: sel.Account.ID,
+			Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
 			Status: st, Stream: true, LatencyMs: time.Since(started).Milliseconds(), Error: err.Error(),
 		})
 		if !headersSent {
@@ -349,7 +349,7 @@ func (h *Handler) HandleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	}
 	recordLog(h.Logs, LogEntry{
 		Protocol: "openai-chat", Method: r.Method, Path: r.URL.Path,
-		Model: responseModel, Product: sel.Product, AccountLabel: sel.Account.Label, AccountID: sel.Account.ID,
+		Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
 		Status: http.StatusOK, Stream: true,
 		FirstTokenMs: res.FirstTokenMs, LatencyMs: time.Since(started).Milliseconds(),
 		PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens,

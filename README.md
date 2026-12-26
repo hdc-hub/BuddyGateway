@@ -42,27 +42,18 @@ cd BuddyGateway
 scripts/build-app.sh
 ```
 
-构建脚本会自动把 `.app` 输出到**数据目录所在的运行目录**，默认探测顺序：
-
-1. `<工作目录>/opencode/`（数据目录 `BuddyGatewayData/` 所在处）
-2. 找不到则回退到项目内 `dist/`
-
-中间产物始终放在项目内 `dist/BuddyGateway.build/`（已从 git 忽略），不会弄脏运行目录。
+默认优先替换工作目录下 `APP/BuddyGateway.app`，保留同级的 `BuddyGatewayData/`。脚本通过已有的应用或数据目录识别运行位置，也兼容原来的 `opencode/`。找不到运行位置时，输出到项目的 `dist/`。编译缓存默认保存在系统临时目录。
 
 ```
 工作/
-├── opencode/                   ← .app 输出到这里
+├── APP/
 │   ├── BuddyGateway.app
-│   └── BuddyGatewayData/       # 账号、配置、探测结果
-└── 自编程序/BuddyGateway/       ← 源码
-    ├── core/  macos/  scripts/
-    ├── dist/BuddyGateway.build/  # 中间产物，可随时删
-    └── README.md  LICENSE
+│   └── BuddyGatewayData/
+└── 自编程序/BuddyGateway/
+    ├── core/
+    ├── macos/
+    └── scripts/
 ```
-
-> **为什么 App 必须和数据目录放在一起**：App 启动时会把「自己同级目录」下的
-> `BuddyGatewayData/` 当作数据目录。这样双击 App 就能自动找到你的账号，
-> 不需要设任何环境变量。
 
 可自定义输出位置：
 

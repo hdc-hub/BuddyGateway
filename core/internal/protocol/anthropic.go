@@ -88,12 +88,12 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	}
 
 	if !req.Stream {
-		res, err := h.ExecuteChatWithSearch(r.Context(), upReq, enableSearch, nil)
+		res, err := h.ExecuteChatWithSearch(r.Context(), &upReq, enableSearch, nil)
 		if err != nil {
 			st := httpStatusFromError(err)
 			recordLog(h.Logs, LogEntry{
 				Protocol: "anthropic", Method: r.Method, Path: r.URL.Path,
-				Model: responseModel, Product: sel.Product, AccountLabel: sel.Account.Label, AccountID: sel.Account.ID,
+				Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
 				Status: st, Stream: false, LatencyMs: time.Since(started).Milliseconds(), Error: err.Error(),
 			})
 			writeAnthropicError(w, st, "api_error", err.Error())
@@ -103,7 +103,7 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		stopReason := mapFinishToAnthropic(res.FinishReason, len(res.ToolCalls) > 0)
 		recordLog(h.Logs, LogEntry{
 			Protocol: "anthropic", Method: r.Method, Path: r.URL.Path,
-			Model: responseModel, Product: sel.Product, AccountLabel: sel.Account.Label, AccountID: sel.Account.ID,
+			Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
 			Status: http.StatusOK, Stream: false,
 			FirstTokenMs: res.FirstTokenMs, LatencyMs: time.Since(started).Milliseconds(),
 			PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens,
@@ -131,7 +131,6 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	nextBlockIdx := 0
 	openBlockType := "" // "" | "thinking" | "text" | "tool_use"
 	openBlockIdx := -1
-	toolBlockMap := map[int]int{} // upstream tool index -> anthropic content block index
 
 	ensureStream := func() {
 		if headersSent {
@@ -169,7 +168,7 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		openBlockIdx = -1
 	}
 
-	res, err := h.ExecuteChatWithSearch(r.Context(), upReq, enableSearch, func(ev upstream.StreamEvent) {
+	res, err := h.ExecuteChatWithSearch(r.Context(), &upReq, enableSearch, func(ev upstream.StreamEvent) {
 		switch ev.Type {
 		case "thinking":
 			ensureStream()
@@ -210,36 +209,10 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			})
 
 		case "tool_delta":
+			// Interleaved upstream calls cannot share an Anthropic block.
+			// Emit each assembled call in order after the stream is complete.
 			ensureStream()
-			bIdx, exists := toolBlockMap[ev.ToolIndex]
-			if !exists {
-				closeCurrentBlock()
-				bIdx = nextBlockIdx
-				nextBlockIdx++
-				toolBlockMap[ev.ToolIndex] = bIdx
-				openBlockType = "tool_use"
-				openBlockIdx = bIdx
-				writeSSENamed(w, flusher, "content_block_start", map[string]any{
-					"type":  "content_block_start",
-					"index": bIdx,
-					"content_block": map[string]any{
-						"type":  "tool_use",
-						"id":    ev.ToolID,
-						"name":  ev.ToolName,
-						"input": map[string]any{},
-					},
-				})
-			}
-			if ev.ToolArgsDelta != "" {
-				writeSSENamed(w, flusher, "content_block_delta", map[string]any{
-					"type":  "content_block_delta",
-					"index": bIdx,
-					"delta": map[string]any{
-						"type":         "input_json_delta",
-						"partial_json": ev.ToolArgsDelta,
-					},
-				})
-			}
+
 		}
 	})
 
@@ -247,7 +220,7 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		st := httpStatusFromError(err)
 		recordLog(h.Logs, LogEntry{
 			Protocol: "anthropic", Method: r.Method, Path: r.URL.Path,
-			Model: responseModel, Product: sel.Product, AccountLabel: sel.Account.Label, AccountID: sel.Account.ID,
+			Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
 			Status: st, Stream: true, LatencyMs: time.Since(started).Milliseconds(), Error: err.Error(),
 		})
 		if !headersSent {
@@ -263,6 +236,20 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 
 	ensureStream()
 	closeCurrentBlock()
+	for _, tc := range res.ToolCalls {
+		writeSSENamed(w, flusher, "content_block_start", map[string]any{
+			"type": "content_block_start", "index": nextBlockIdx,
+			"content_block": map[string]any{"type": "tool_use", "id": tc.ID, "name": tc.Name, "input": map[string]any{}},
+		})
+		if tc.Arguments != "" {
+			writeSSENamed(w, flusher, "content_block_delta", map[string]any{
+				"type": "content_block_delta", "index": nextBlockIdx,
+				"delta": map[string]any{"type": "input_json_delta", "partial_json": tc.Arguments},
+			})
+		}
+		writeSSENamed(w, flusher, "content_block_stop", map[string]any{"type": "content_block_stop", "index": nextBlockIdx})
+		nextBlockIdx++
+	}
 	stopReason := mapFinishToAnthropic(res.FinishReason, len(res.ToolCalls) > 0)
 	writeSSENamed(w, flusher, "message_delta", map[string]any{
 		"type": "message_delta",
@@ -280,7 +267,7 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 
 	recordLog(h.Logs, LogEntry{
 		Protocol: "anthropic", Method: r.Method, Path: r.URL.Path,
-		Model: responseModel, Product: sel.Product, AccountLabel: sel.Account.Label, AccountID: sel.Account.ID,
+		Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
 		Status: http.StatusOK, Stream: true,
 		FirstTokenMs: res.FirstTokenMs, LatencyMs: time.Since(started).Milliseconds(),
 		PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens,

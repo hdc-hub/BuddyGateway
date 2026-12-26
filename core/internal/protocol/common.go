@@ -102,51 +102,82 @@ var builtinWebSearchToolDef = map[string]any{
 	},
 }
 
-// ExecuteChatWithSearch runs upstream.Chat, handling up to 3 automatic rounds when the
-// client requested built-in web search and the model invokes builtinWebSearchToolName.
-func (h *Handler) ExecuteChatWithSearch(
-	ctx context.Context,
-	req upstream.ChatRequest,
-	enableBuiltinSearch bool,
-	onEvent func(upstream.StreamEvent),
-) (upstream.ChatResult, error) {
-	if !enableBuiltinSearch {
-		return h.callWithCooldown(ctx, req, onEvent)
+// ExecuteChatWithSearch updates req.Account when a different account actually
+// handled this request. Keep all later search rounds on that same account.
+func (h *Handler) ExecuteChatWithSearch(ctx context.Context, req *upstream.ChatRequest, search bool, onEvent func(upstream.StreamEvent)) (upstream.ChatResult, error) {
+	if !search {
+		return h.callWithCooldown(ctx, req, true, onEvent)
 	}
-
-	// Inject the official web_search function tool alongside any caller tools.
-	curReq := req
+	started := time.Now()
+	curReq := *req
 	curReq.Tools = append([]any{builtinWebSearchToolDef}, req.Tools...)
-
 	const maxSearchRounds = 3
-	for round := 0; round < maxSearchRounds; round++ {
-		// Buffer events while checking if the model wants to run web search.
-		// If the model starts emitting normal text without calling search, forward immediately on the final round or buffer cleanly.
-		var buffered []upstream.StreamEvent
-		res, err := h.callWithCooldown(ctx, curReq, func(ev upstream.StreamEvent) {
-			buffered = append(buffered, ev)
-		})
+	var usage upstream.Usage
+	var first time.Time
+	var text, thinking strings.Builder
+	for round := 0; ; round++ {
+		if round == maxSearchRounds {
+			curReq.Tools = req.Tools
+		}
+		// Forward prose immediately. Only tool calls need classification; usage
+		// and finish are emitted once, when the last round has completed.
+		forward := func(ev upstream.StreamEvent) {
+			if ev.Type != "text" && ev.Type != "thinking" {
+				return
+			}
+			if first.IsZero() {
+				first = time.Now()
+			}
+			if onEvent != nil {
+				onEvent(ev)
+			}
+		}
+		res, err := h.callWithCooldown(ctx, &curReq, round == 0, forward)
+		req.Account = curReq.Account
 		if err != nil {
 			return res, err
 		}
-
-		// Check if any tool call is our internal web search tool.
-		var searchCalls []upstream.ToolCall
+		usage.PromptTokens += res.Usage.PromptTokens
+		usage.CompletionTokens += res.Usage.CompletionTokens
+		usage.TotalTokens += res.Usage.TotalTokens
+		usage.ReasoningTokens += res.Usage.ReasoningTokens
+		usage.CachedTokens += res.Usage.CachedTokens
+		text.WriteString(res.Content)
+		thinking.WriteString(res.Reasoning)
+		var searchCalls, external []upstream.ToolCall
 		for _, tc := range res.ToolCalls {
 			if tc.Name == builtinWebSearchToolName {
 				searchCalls = append(searchCalls, tc)
+			} else {
+				external = append(external, tc)
 			}
 		}
-		if len(searchCalls) == 0 {
-			// No internal search calls -> replay buffered events to caller and return.
+		// A caller tool requires the client's reply. Return it to the caller
+		// instead of swallowing it or leaking an internal tool into their history.
+		if len(searchCalls) == 0 || len(external) > 0 {
+			res.Content, res.Reasoning = text.String(), thinking.String()
+			res.ToolCalls = external
+			res.Usage = usage
+			if first.IsZero() && len(external) > 0 {
+				first = time.Now()
+			}
+			if !first.IsZero() {
+				res.FirstTokenMs = first.Sub(started).Milliseconds()
+			}
 			if onEvent != nil {
-				for _, ev := range buffered {
-					onEvent(ev)
+				for i, tc := range external {
+					onEvent(upstream.StreamEvent{Type: "tool_delta", ToolIndex: i, ToolID: tc.ID, ToolName: tc.Name, ToolArgsDelta: tc.Arguments})
 				}
+				onEvent(upstream.StreamEvent{Type: "finish", FinishReason: res.FinishReason, Usage: &res.Usage})
 			}
 			return res, nil
 		}
-
+		if round == maxSearchRounds {
+			return res, errors.New("upstream exceeded web search round limit")
+		}
+		if acc, ok := h.Router.Store.GetAccount(curReq.Account.ID); ok {
+			curReq.Account = acc
+		}
 		// Append assistant tool_calls message + executed search results, then loop.
 		assistantToolCalls := make([]any, 0, len(searchCalls))
 		for _, tc := range searchCalls {
@@ -194,22 +225,35 @@ func (h *Handler) ExecuteChatWithSearch(
 				"content":      content,
 			})
 		}
-	}
 
-	// Final round without the search tool to force a direct answer, streaming straight to caller.
-	curReq.Tools = req.Tools
-	return h.callWithCooldown(ctx, curReq, onEvent)
+	}
 }
 
-func (h *Handler) callWithCooldown(ctx context.Context, req upstream.ChatRequest, onEvent func(upstream.StreamEvent)) (upstream.ChatResult, error) {
-	res, err := h.Router.ChatWithAuthRetry(ctx, req, onEvent)
-	if err != nil {
+// Retry only explicit upstream rejections before the first content or tool
+// delta. A transport failure may already have incurred a charge.
+func (h *Handler) callWithCooldown(ctx context.Context, req *upstream.ChatRequest, allowAlternate bool, onEvent func(upstream.StreamEvent)) (upstream.ChatResult, error) {
+	for {
+		res, err := h.Router.ChatWithAuthRetry(ctx, *req, onEvent)
 		var ue *upstream.UpstreamError
-		if errors.As(err, &ue) && (ue.Status == http.StatusTooManyRequests || ue.Code == 6004) {
+		if err == nil || ctx.Err() != nil || !errors.As(err, &ue) {
+			return res, err
+		}
+		limited := ue.Status == http.StatusTooManyRequests || ue.Code == 6004
+		exhausted := ue.Status == http.StatusPaymentRequired || ue.Code == 14018
+		if limited || exhausted {
 			h.Router.MarkCooldown(req.Account.ID, req.Model, 2*time.Minute)
 		}
+		if !allowAlternate || res.Started || !(limited || exhausted || ue.Status == http.StatusUnauthorized || ue.Status == http.StatusServiceUnavailable || ue.Code == 11158) {
+			return res, err
+		}
+		alt, altErr := h.Router.AlternateAccount(ctx, req.Account, req.Model)
+		if altErr != nil || ctx.Err() != nil {
+			return res, err
+		}
+		req.Account = alt.Account
+		req.DefaultEffort = h.Router.DefaultEffort(alt.Account.ID, req.Model)
+		allowAlternate = false
 	}
-	return res, err
 }
 
 func readBodyLimited(r *http.Request, limitBytes int64) ([]byte, error) {

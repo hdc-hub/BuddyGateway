@@ -7,7 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"runtime"
+	"runtime/metrics"
 	"strings"
 	"time"
 
@@ -79,27 +79,14 @@ func (a *AdminServer) Stop(ctx context.Context) error {
 func (a *AdminServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	running, addr, lastErr := a.Proxy.State()
 	cfg := a.Proxy.Router.Store.Config()
-	accounts := a.Proxy.Router.Store.Accounts()
+	groups := a.Proxy.Router.ChannelCounts()
+	wbGroup := groups[config.ProductWorkBuddy]
+	aiGroup := groups[config.ProductCodeBuddy]
+	qwGroup := groups[config.ProductQwenWork]
 
-	wbAcc, cbAcc, qwAcc := 0, 0, 0
-	for _, acc := range accounts {
-		switch acc.Product {
-		case config.ProductWorkBuddy:
-			wbAcc++
-		case config.ProductQwenWork:
-			qwAcc++
-		default:
-			cbAcc++
-		}
-	}
-	// Counts reflect usable (static-filtered, probe-aware) models, not raw catalog size.
-	wbGroup := a.Proxy.Router.ChannelModelsFor(config.ProductWorkBuddy)
-	aiGroup := a.Proxy.Router.ChannelModelsFor(config.ProductCodeBuddy)
-	qwGroup := a.Proxy.Router.ChannelModelsFor(config.ProductQwenWork)
-
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	memMB := float64(ms.Sys) / (1024 * 1024)
+	samples := []metrics.Sample{{Name: "/memory/classes/total:bytes"}, {Name: "/memory/classes/heap/released:bytes"}}
+	metrics.Read(samples)
+	memMB := float64(samples[0].Value.Uint64()-samples[1].Value.Uint64()) / (1024 * 1024)
 
 	writeAdminJSON(w, http.StatusOK, map[string]any{
 		"running":           running,
@@ -111,19 +98,19 @@ func (a *AdminServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"successRequests":   a.Proxy.Logs.SuccessRequests.Load(),
 		"totalPromptTokens": a.Proxy.Logs.TotalPromptTok.Load(),
 		"totalOutputTokens": a.Proxy.Logs.TotalOutputTok.Load(),
-		"workbuddyAccounts": wbAcc,
-		"codebuddyAccounts": cbAcc,
-		"qwenworkAccounts":  qwAcc,
-		"workbuddyModels":   wbGroup.ChatTotal,
-		"codebuddyModels":   aiGroup.ChatTotal,
-		"qwenworkModels":    qwGroup.ChatTotal,
-		"workbuddyMedia":    wbGroup.MediaTotal,
-		"codebuddyMedia":    aiGroup.MediaTotal,
-		"qwenworkMedia":     qwGroup.MediaTotal,
-		"workbuddyExcluded": wbGroup.StaticExcluded + wbGroup.UnavailableN,
-		"codebuddyExcluded": aiGroup.StaticExcluded + aiGroup.UnavailableN,
-		"qwenworkExcluded":  qwGroup.StaticExcluded + qwGroup.UnavailableN,
-		"mergedModels":      wbGroup.ChatTotal + aiGroup.ChatTotal + qwGroup.ChatTotal,
+		"workbuddyAccounts": wbGroup.Accounts,
+		"codebuddyAccounts": aiGroup.Accounts,
+		"qwenworkAccounts":  qwGroup.Accounts,
+		"workbuddyModels":   wbGroup.Chat,
+		"codebuddyModels":   aiGroup.Chat,
+		"qwenworkModels":    qwGroup.Chat,
+		"workbuddyMedia":    wbGroup.Media,
+		"codebuddyMedia":    aiGroup.Media,
+		"qwenworkMedia":     qwGroup.Media,
+		"workbuddyExcluded": wbGroup.Excluded,
+		"codebuddyExcluded": aiGroup.Excluded,
+		"qwenworkExcluded":  qwGroup.Excluded,
+		"mergedModels":      wbGroup.Chat + aiGroup.Chat + qwGroup.Chat,
 		"config":            cfg,
 	})
 }
@@ -349,14 +336,15 @@ func (a *AdminServer) handlePutRouting(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *AdminServer) handleGetChannelModels(w http.ResponseWriter, r *http.Request) {
-	wb := a.Proxy.Router.ChannelModelsFor(config.ProductWorkBuddy)
-	ai := a.Proxy.Router.ChannelModelsFor(config.ProductCodeBuddy)
-	qw := a.Proxy.Router.ChannelModelsFor(config.ProductQwenWork)
+	groups, statuses := a.Proxy.Router.ChannelCatalogs()
+	wb := groups[config.ProductWorkBuddy]
+	ai := groups[config.ProductCodeBuddy]
+	qw := groups[config.ProductQwenWork]
 	writeAdminJSON(w, http.StatusOK, map[string]any{
 		"workbuddy":     wb,
 		"workbuddyAi":   ai,
 		"qwenwork":      qw,
-		"probeStatuses": a.Proxy.Router.Store.ModelStatuses(),
+		"probeStatuses": statuses,
 	})
 }
 

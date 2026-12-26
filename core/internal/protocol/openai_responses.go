@@ -87,12 +87,12 @@ func (h *Handler) HandleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if !req.Stream {
-		res, err := h.ExecuteChatWithSearch(r.Context(), upReq, enableSearch, nil)
+		res, err := h.ExecuteChatWithSearch(r.Context(), &upReq, enableSearch, nil)
 		if err != nil {
 			st := httpStatusFromError(err)
 			recordLog(h.Logs, LogEntry{
 				Protocol: "openai-responses", Method: r.Method, Path: r.URL.Path,
-				Model: responseModel, Product: sel.Product, AccountLabel: sel.Account.Label, AccountID: sel.Account.ID,
+				Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
 				Status: st, Stream: false, LatencyMs: time.Since(started).Milliseconds(), Error: err.Error(),
 			})
 			writeOpenAIError(w, st, "upstream_error", err.Error())
@@ -101,7 +101,7 @@ func (h *Handler) HandleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 		obj := buildResponsesObject(respID, createdAt, responseModel, "completed", res)
 		recordLog(h.Logs, LogEntry{
 			Protocol: "openai-responses", Method: r.Method, Path: r.URL.Path,
-			Model: responseModel, Product: sel.Product, AccountLabel: sel.Account.Label, AccountID: sel.Account.ID,
+			Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
 			Status: http.StatusOK, Stream: false,
 			FirstTokenMs: res.FirstTokenMs, LatencyMs: time.Since(started).Milliseconds(),
 			PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens,
@@ -120,10 +120,10 @@ func (h *Handler) HandleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 		return s
 	}
 
-	reasoningItemID := "rs_" + config.RandomHex(8)
-	messageItemID := "msg_" + config.RandomHex(8)
+	var reasoningItemID, messageItemID string
+
 	reasoningStarted := false
-	reasoningDone := false
+
 	reasoningOutIdx := -1
 	messageStarted := false
 	messageOutIdx := -1
@@ -160,23 +160,28 @@ func (h *Handler) HandleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 		})
 	}
 
+	// Final output reuses the exact items (including IDs and order) sent over SSE.
+	output := make([]any, 0)
+	finishItem := func(idx int, item map[string]any) {
+		for len(output) <= idx {
+			output = append(output, nil)
+		}
+		output[idx] = item
+		writeSSENamed(w, flusher, "response.output_item.done", map[string]any{"type": "response.output_item.done", "sequence_number": nextSeq(), "output_index": idx, "item": item})
+	}
 	closeReasoning := func() {
-		if !reasoningStarted || reasoningDone {
+		if !reasoningStarted {
 			return
 		}
-		reasoningDone = true
+		reasoningStarted = false
 		txt := fullThinking.String()
 		writeSSENamed(w, flusher, "response.reasoning_summary_text.done", map[string]any{
 			"type": "response.reasoning_summary_text.done", "sequence_number": nextSeq(),
 			"item_id": reasoningItemID, "output_index": reasoningOutIdx, "summary_index": 0, "text": txt,
 		})
-		writeSSENamed(w, flusher, "response.output_item.done", map[string]any{
-			"type": "response.output_item.done", "sequence_number": nextSeq(),
-			"output_index": reasoningOutIdx,
-			"item": map[string]any{
-				"id": reasoningItemID, "type": "reasoning", "status": "completed",
-				"summary": []map[string]any{{"type": "summary_text", "text": txt}},
-			},
+		finishItem(reasoningOutIdx, map[string]any{
+			"id": reasoningItemID, "type": "reasoning", "status": "completed",
+			"summary": []map[string]any{{"type": "summary_text", "text": txt}},
 		})
 	}
 
@@ -194,23 +199,22 @@ func (h *Handler) HandleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 			"item_id": messageItemID, "output_index": messageOutIdx, "content_index": 0,
 			"part": map[string]any{"type": "output_text", "text": txt, "annotations": []any{}},
 		})
-		writeSSENamed(w, flusher, "response.output_item.done", map[string]any{
-			"type": "response.output_item.done", "sequence_number": nextSeq(),
-			"output_index": messageOutIdx,
-			"item": map[string]any{
-				"id": messageItemID, "type": "message", "role": "assistant", "status": "completed",
-				"content": []map[string]any{{"type": "output_text", "text": txt, "annotations": []any{}}},
-			},
+		finishItem(messageOutIdx, map[string]any{
+			"id": messageItemID, "type": "message", "role": "assistant", "status": "completed",
+			"content": []map[string]any{{"type": "output_text", "text": txt, "annotations": []any{}}},
 		})
 		messageStarted = false
 	}
 
-	res, err := h.ExecuteChatWithSearch(r.Context(), upReq, enableSearch, func(ev upstream.StreamEvent) {
+	res, err := h.ExecuteChatWithSearch(r.Context(), &upReq, enableSearch, func(ev upstream.StreamEvent) {
 		switch ev.Type {
 		case "thinking":
 			ensureStream()
+			closeMessage()
 			if !reasoningStarted {
 				reasoningStarted = true
+				reasoningItemID = "rs_" + config.RandomHex(8)
+				fullThinking.Reset()
 				reasoningOutIdx = nextOutIdx
 				nextOutIdx++
 				writeSSENamed(w, flusher, "response.output_item.added", map[string]any{
@@ -231,6 +235,8 @@ func (h *Handler) HandleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 			closeReasoning()
 			if !messageStarted {
 				messageStarted = true
+				messageItemID = "msg_" + config.RandomHex(8)
+				fullText.Reset()
 				messageOutIdx = nextOutIdx
 				nextOutIdx++
 				writeSSENamed(w, flusher, "response.output_item.added", map[string]any{
@@ -274,8 +280,8 @@ func (h *Handler) HandleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 						"call_id": ac.callID, "name": ac.name, "arguments": "",
 					},
 				})
-			} else if ev.ToolName != "" && ac.name == "" {
-				ac.name = ev.ToolName
+			} else if ev.ToolName != "" {
+				ac.name += ev.ToolName
 			}
 			if ev.ToolArgsDelta != "" {
 				ac.args.WriteString(ev.ToolArgsDelta)
@@ -291,7 +297,7 @@ func (h *Handler) HandleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 		st := httpStatusFromError(err)
 		recordLog(h.Logs, LogEntry{
 			Protocol: "openai-responses", Method: r.Method, Path: r.URL.Path,
-			Model: responseModel, Product: sel.Product, AccountLabel: sel.Account.Label, AccountID: sel.Account.ID,
+			Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
 			Status: st, Stream: true, LatencyMs: time.Since(started).Milliseconds(), Error: err.Error(),
 		})
 		if !headersSent {
@@ -318,23 +324,19 @@ func (h *Handler) HandleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 			"type": "response.function_call_arguments.done", "sequence_number": nextSeq(),
 			"item_id": ac.itemID, "output_index": ac.outIdx, "arguments": argsStr,
 		})
-		writeSSENamed(w, flusher, "response.output_item.done", map[string]any{
-			"type": "response.output_item.done", "sequence_number": nextSeq(),
-			"output_index": ac.outIdx,
-			"item": map[string]any{
-				"id": ac.itemID, "type": "function_call", "status": "completed",
-				"call_id": ac.callID, "name": ac.name, "arguments": argsStr,
-			},
+		finishItem(ac.outIdx, map[string]any{
+			"id": ac.itemID, "type": "function_call", "status": "completed",
+			"call_id": ac.callID, "name": ac.name, "arguments": argsStr,
 		})
 	}
 
-	finalObj := buildResponsesObject(respID, createdAt, responseModel, "completed", res)
+	finalObj := responsesObject(respID, createdAt, responseModel, "completed", res, output)
 	writeSSENamed(w, flusher, "response.completed", map[string]any{
 		"type": "response.completed", "sequence_number": nextSeq(), "response": finalObj,
 	})
 	recordLog(h.Logs, LogEntry{
 		Protocol: "openai-responses", Method: r.Method, Path: r.URL.Path,
-		Model: responseModel, Product: sel.Product, AccountLabel: sel.Account.Label, AccountID: sel.Account.ID,
+		Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
 		Status: http.StatusOK, Stream: true,
 		FirstTokenMs: res.FirstTokenMs, LatencyMs: time.Since(started).Milliseconds(),
 		PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens,
@@ -374,6 +376,9 @@ func buildResponsesObject(id string, createdAt int64, model, status string, res 
 			"arguments": tc.Arguments,
 		})
 	}
+	return responsesObject(id, createdAt, model, status, res, output)
+}
+func responsesObject(id string, createdAt int64, model, status string, res upstream.ChatResult, output []any) map[string]any {
 	return map[string]any{
 		"id":          id,
 		"object":      "response",

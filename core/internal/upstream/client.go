@@ -170,6 +170,7 @@ type StreamEvent struct {
 }
 
 type ChatResult struct {
+	Started      bool // content or tool deltas received, even on an early error
 	ID           string
 	Model        string
 	Content      string
@@ -218,7 +219,7 @@ func (c *Client) Chat(ctx context.Context, req ChatRequest, onEvent func(StreamE
 	}
 	res, err := c.chatOnce(ctx, req, onEvent)
 	// Automatic one-time fallback: if desensitize is on and upstream still hits 11128 before any output, fold system into user.
-	if err != nil && req.Desensitize && !req.FoldSystem && Is11128Error(err) && res.Content == "" && res.Reasoning == "" && len(res.ToolCalls) == 0 {
+	if err != nil && req.Desensitize && !req.FoldSystem && Is11128Error(err) && !res.Started && ctx.Err() == nil {
 		retryReq := req
 		retryReq.FoldSystem = true
 		return c.chatOnce(ctx, retryReq, onEvent)
@@ -277,7 +278,9 @@ func (c *Client) chatOnce(ctx context.Context, req ChatRequest, onEvent func(Str
 	}
 	httpReq.Header = BuildHeaders(req.Account, endpoint, req.ConversationID)
 
-	resp, err := c.HTTP.Do(httpReq)
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	resp, err := c.HTTP.Do(httpReq.WithContext(streamCtx))
 	if err != nil {
 		if IsClientCanceled(err) || ctx.Err() != nil {
 			return ChatResult{}, fmt.Errorf("%w: %v", ErrClientCanceled, err)
@@ -303,7 +306,7 @@ func (c *Client) chatOnce(ctx context.Context, req ChatRequest, onEvent func(Str
 		}
 	}
 
-	return readChatSSE(resp.Body, model, started, onEvent)
+	return readChatSSE(idleReader{resp.Body, cancel, 3 * time.Minute}, model, started, onEvent)
 }
 
 func readChatSSE(r io.Reader, model string, started time.Time, onEvent func(StreamEvent)) (ChatResult, error) {
@@ -318,11 +321,11 @@ func readChatSSE(r io.Reader, model string, started time.Time, onEvent func(Stre
 	var thinkBuf strings.Builder
 	toolMap := map[int]*ToolCall{}
 	var toolOrder []int
-	firstRecorded := false
+	done := false
 
 	markFirst := func() {
-		if !firstRecorded {
-			firstRecorded = true
+		if !res.Started {
+			res.Started = true
 			res.FirstTokenMs = time.Since(started).Milliseconds()
 		}
 	}
@@ -341,13 +344,17 @@ func readChatSSE(r io.Reader, model string, started time.Time, onEvent func(Stre
 		} else {
 			continue
 		}
-		if data == "" || data == "[DONE]" {
+		if data == "[DONE]" {
+			done = true
+			break
+		}
+		if data == "" {
 			continue
 		}
 
 		var chunk map[string]any
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			continue
+			return res, fmt.Errorf("invalid upstream SSE chunk: %w", err)
 		}
 
 		// Check upstream business error envelope inside HTTP 200 stream.
@@ -441,6 +448,7 @@ func readChatSSE(r io.Reader, model string, started time.Time, onEvent func(Stre
 					}
 					tc, exists := toolMap[idx]
 					if !exists {
+						markFirst()
 						tc = &ToolCall{Index: idx, Type: "function"}
 						toolMap[idx] = tc
 						toolOrder = append(toolOrder, idx)
@@ -492,6 +500,9 @@ func readChatSSE(r io.Reader, model string, started time.Time, onEvent func(Stre
 		return res, fmt.Errorf("upstream SSE read error: %w", err)
 	}
 
+	if res.FinishReason == "" && (!done || !res.Started) {
+		return res, ErrIncompleteStream
+	}
 	res.Content = textBuf.String()
 	res.Reasoning = thinkBuf.String()
 	for _, idx := range toolOrder {

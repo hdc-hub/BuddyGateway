@@ -35,77 +35,147 @@ func IsMediaModel(m config.ModelInfo) bool {
 
 const probeTTL = 24 * time.Hour
 
-// otherChannelIDs returns the set of model IDs present on the other channels.
-// With three channels there is no single "other", so it collects every channel
-// except the requested one. The UI uses this to mark models that are also
-// reachable elsewhere.
-func (r *Router) otherChannelIDs(product string) map[string]bool {
-	current := config.NormalizeProduct(product)
-	set := map[string]bool{}
-	for _, acc := range r.Store.Accounts() {
-		if !acc.Enabled || acc.Product == "" || acc.Product == current {
-			continue
-		}
-		for _, m := range acc.Models {
-			set[m.ID] = true
-		}
+// Use the same eligibility rules for listing and routing. Temporary failures
+// rank below unknown accounts, and a healthy account wins regardless of order.
+func availability(a config.Account, m config.ModelInfo, st config.ModelStatus, now int64) (string, string) {
+	if strings.TrimSpace(a.BearerToken) == "" {
+		return "unavailable", "未登录"
 	}
-	return set
+	free := m.Free || (m.CreditMultiplier != nil && *m.CreditMultiplier == 0)
+	credits := a.Credits
+	if !free && !credits.Unlimited && credits.Remaining != nil && *credits.Remaining <= 0 && credits.LastError == "" {
+		return "unavailable", "额度不足"
+	}
+	if st.CheckedAt > 0 && now-st.CheckedAt < probeTTL.Milliseconds() {
+		return probeDisplay(st)
+	}
+	return "unprobed", "未探测"
 }
 
-// ChannelModelsFor builds the grouped, availability-filtered model list for one
-// channel. Static filtering is automatic; probe results mark "unavailable" chat
-// models. Media models always appear in their own folded group.
-func (r *Router) ChannelModelsFor(product string) config.ChannelModels {
-	product = config.NormalizeProduct(product)
-	statuses := r.Store.ModelStatuses()
-	otherIDs := r.otherChannelIDs(product)
-	out := config.ChannelModels{
-		Product:     product,
-		Chat:        []config.ModelView{},
-		Media:       []config.ModelView{},
-		Unavailable: []config.ModelView{},
+func statusRank(status string) int {
+	switch status {
+	case "ok":
+		return 3
+	case "unprobed":
+		return 2
+	case "transient":
+		return 1
 	}
-	nowMs := time.Now().UnixMilli()
+	return 0
+}
 
-	seen := map[string]bool{}
+func (r *Router) ChannelModelsFor(product string) config.ChannelModels {
+	return buildChannel(config.NormalizeProduct(product), r.Store.Accounts(), r.Store.ModelStatuses(), time.Now().UnixMilli())
+}
+
+// ChannelCounts is a compact status snapshot. Polling the menu bar does
+// not need to construct ModelViews or compare model IDs across products.
+type ChannelCounts struct {
+	Accounts, Chat, Media, Excluded int
+}
+
+func (r *Router) ChannelCounts() map[string]*ChannelCounts {
+	const (
+		excluded = 1
+		media    = 2
+		chat     = 3
+	)
+	counts := map[string]*ChannelCounts{}
+	categories := map[string]map[string]int{}
+	for _, product := range config.AllProducts {
+		counts[product] = &ChannelCounts{}
+		categories[product] = map[string]int{}
+	}
+	statuses := r.Store.ModelStatuses()
+	now := time.Now().UnixMilli()
 	for _, acc := range r.Store.Accounts() {
-		if !acc.Enabled || acc.Product != product {
+		counts[acc.Product].Accounts++
+		if !acc.Enabled {
+			continue
+		}
+		models := categories[acc.Product]
+		for _, m := range acc.Models {
+			if models[m.ID] == chat {
+				continue
+			}
+			category := excluded
+			if IsMediaModel(m) {
+				category = media
+			} else if !IsExcludedForProduct(acc.Product, m) {
+				status, _ := availability(acc, m, statuses[acc.ID][m.ID], now)
+				if status != "unavailable" {
+					category = chat
+				}
+			}
+			models[m.ID] = max(models[m.ID], category)
+		}
+	}
+	for product, models := range categories {
+		c := counts[product]
+		for _, category := range models {
+			switch category {
+			case chat:
+				c.Chat++
+			case media:
+				c.Media++
+			case excluded:
+				c.Excluded++
+			}
+		}
+	}
+	return counts
+}
+
+// ChannelCatalogs shares one snapshot across all three channel views.
+func (r *Router) ChannelCatalogs() (map[string]config.ChannelModels, map[string]map[string]config.ModelStatus) {
+	accounts, statuses := r.Store.Accounts(), r.Store.ModelStatuses()
+	now := time.Now().UnixMilli()
+	groups := make(map[string]config.ChannelModels, len(config.AllProducts))
+	for _, product := range config.AllProducts {
+		groups[product] = buildChannel(product, accounts, statuses, now)
+	}
+	return groups, statuses
+}
+
+func buildChannel(product string, accounts []config.Account, statuses map[string]map[string]config.ModelStatus, now int64) config.ChannelModels {
+	out := config.ChannelModels{Product: product, Chat: []config.ModelView{}, Media: []config.ModelView{}, Unavailable: []config.ModelView{}}
+	other := map[string]bool{}
+	best := map[string]config.ModelView{}
+	var order []string
+	for _, acc := range accounts {
+		if !acc.Enabled {
 			continue
 		}
 		for _, m := range acc.Models {
-			if seen[m.ID] {
+			if acc.Product != product {
+				other[m.ID] = true
 				continue
 			}
-			seen[m.ID] = true
-
-			view := config.ModelView{
-				ModelInfo:   m,
-				Status:      "unprobed",
-				StatusText:  "未探测",
-				AlsoOnOther: otherIDs[m.ID],
-			}
-			st := statuses[acc.ID][m.ID]
-			if st.CheckedAt > 0 && nowMs-st.CheckedAt < int64(probeTTL.Milliseconds()) {
-				view.Status, view.StatusText = probeDisplay(st)
-			}
-
-			if IsMediaModel(m) {
-				out.Media = append(out.Media, view)
-				continue
-			}
-			if IsExcludedForProduct(product, m) {
-				out.StaticExcluded++
-				continue
-			}
-			if view.Status == "unavailable" {
-				out.Unavailable = append(out.Unavailable, view)
+			status, label := availability(acc, m, statuses[acc.ID][m.ID], now)
+			if prev, ok := best[m.ID]; ok {
+				if statusRank(prev.Status) >= statusRank(status) {
+					continue
+				}
 			} else {
-				out.Chat = append(out.Chat, view)
+				order = append(order, m.ID)
 			}
+			best[m.ID] = config.ModelView{ModelInfo: m, Status: status, StatusText: label}
 		}
 	}
-
+	for _, id := range order {
+		view := best[id]
+		view.AlsoOnOther = other[id]
+		switch {
+		case IsMediaModel(view.ModelInfo):
+			out.Media = append(out.Media, view)
+		case IsExcludedForProduct(product, view.ModelInfo):
+			out.StaticExcluded++
+		case view.Status == "unavailable":
+			out.Unavailable = append(out.Unavailable, view)
+		default:
+			out.Chat = append(out.Chat, view)
+		}
+	}
 	out.ChatTotal = len(out.Chat)
 	out.MediaTotal = len(out.Media)
 	out.UnavailableN = len(out.Unavailable)

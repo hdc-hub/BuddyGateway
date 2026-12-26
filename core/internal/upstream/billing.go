@@ -83,6 +83,7 @@ func (c *Client) FetchCredits(ctx context.Context, acc config.Account) config.Cr
 
 	var remaining, total, used float64
 	unlimited := false
+	hasBalance := false
 	for _, rawItem := range items {
 		item, _ := rawItem.(map[string]any)
 		if item == nil {
@@ -108,6 +109,7 @@ func (c *Client) FetchCredits(ctx context.Context, acc config.Account) config.Cr
 			unlimited = true
 		}
 		if left != nil && *left >= 0 {
+			hasBalance = true
 			remaining += *left
 		}
 		if size != nil && *size >= 0 {
@@ -126,7 +128,10 @@ func (c *Client) FetchCredits(ctx context.Context, acc config.Account) config.Cr
 		r := math.Round(remaining*100) / 100
 		t := math.Round(total*100) / 100
 		u := math.Round(used*100) / 100
-		snap.Remaining = &r
+		// Missing balances must not disable every paid model.
+		if hasBalance {
+			snap.Remaining = &r
+		}
 		snap.Total = &t
 		snap.Used = &u
 	}

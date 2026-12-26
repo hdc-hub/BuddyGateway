@@ -5,7 +5,7 @@ set -euo pipefail
 # BuddyGateway 一键构建
 #
 # 设计原则：源码与产物严格分离。
-#   - 最终 .app 写入 OUT_DIR（默认是【运行目录】，见下方说明）
+#   - 最终 .app 写入 OUT_DIR（优先使用已有的 APP 运行目录）
 #   - 所有中间产物（Go/Swift 缓存、临时 .app）写入 BUILD_DIR
 #   - 产物绝不允许混进源码目录（core/、macos/、scripts/），脚本会强制校验
 #
@@ -22,11 +22,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="BuddyGateway"
 
-# 默认运行目录：源码在 <工作>/自编程序/BuddyGateway，数据目录在 <工作>/opencode/。
-# 依次探测常见相对位置（../../opencode、../opencode），取第一个存在的；
-# 都不存在则回退到项目内 dist/，保证在别的机器上克隆后也能构建。
+# 优先定位与源码分离的 APP 运行目录，兼容之前的 opencode 目录。
+# 仅在检测到本应用或数据目录时选择 APP，避免写入无关的同名目录。
 DEFAULT_RUN_DIR=""
-for CANDIDATE in "$(cd "${ROOT}/../.." && pwd)/opencode" "$(cd "${ROOT}/.." && pwd)/opencode"; do
+for CANDIDATE in "$(cd "${ROOT}/../.." && pwd)/APP" "$(cd "${ROOT}/.." && pwd)/APP" "$(cd "${ROOT}/../.." && pwd)/opencode" "$(cd "${ROOT}/.." && pwd)/opencode"; do
+  if [[ "${CANDIDATE##*/}" == APP && ! -d "${CANDIDATE}/BuddyGateway.app" && ! -d "${CANDIDATE}/BuddyGatewayData" ]]; then
+    continue
+  fi
   if [[ -d "${CANDIDATE}" ]]; then
     DEFAULT_RUN_DIR="${CANDIDATE}"
     break
@@ -37,13 +39,9 @@ if [[ -n "${DEFAULT_RUN_DIR}" ]]; then
 else
   OUT_DIR="${BUDDY_APP_OUT:-${ROOT}/dist}"
 fi
-# 所有中间产物目录：始终留在项目内 dist/ 下，不污染运行目录。
-BUILD_DIR="${BUDDY_BUILD_DIR:-${ROOT}/dist/${APP_NAME}.build}"
-
-# -----------------------------------------------------------------------------
-# 强校验：产物绝不能混进源码目录（core/、macos/、scripts/、项目根）。
-# 中间产物只允许在 dist/ 下；.app 允许在 dist/ 或源码树之外。
-# -----------------------------------------------------------------------------
+# 编译缓存与打包目录独立于源码和账号数据。
+BUILD_DIR="${BUDDY_BUILD_DIR:-${TMPDIR:-/tmp}/BuddyGateway.build-$UID}"
+# 显式指定项目内路径时，仅允许 dist/，兼容旧构建方式。
 ALLOWED_DIST="${ROOT}/dist"
 for D in "${OUT_DIR}" "${BUILD_DIR}"; do
   case "${D}/" in
@@ -60,6 +58,10 @@ mkdir -p "${OUT_DIR}" "${BUILD_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 BUILD_DIR="$(cd "${BUILD_DIR}" && pwd)"
 
+if [[ "${BUILD_DIR}" == "${OUT_DIR}" ]]; then
+  echo "ERROR: 构建目录与运行目录不能相同。" >&2
+  exit 1
+fi
 CORE_BIN="${BUILD_DIR}/buddy-core"
 TMP_APP="${BUILD_DIR}/${APP_NAME}.app"
 SWIFT_SCRATCH="${BUILD_DIR}/swift-scratch"
@@ -141,12 +143,31 @@ cat > "${TMP_APP}/Contents/Info.plist" <<'PLIST'
 PLIST
 
 # Ad-hoc sign so macOS Gatekeeper / local launch runs smoothly.
-codesign --force --deep --sign - "${TMP_APP}" >/dev/null 2>&1 || true
+codesign --force --deep --sign - "${TMP_APP}"
+codesign --verify --deep "${TMP_APP}"
 
-# Atomically replace the app bundle in the output directory only.
-rm -rf "${APP_BUNDLE}"
-cp -R "${TMP_APP}" "${APP_BUNDLE}"
-rm -rf "${TMP_APP}"
+# Keep the existing app intact until the staged copy passes verification.
+if [[ -L "${APP_BUNDLE}" || ( -e "${APP_BUNDLE}" && ! -d "${APP_BUNDLE}/Contents" ) ]]; then
+  echo "ERROR: 目标不是标准应用目录：${APP_BUNDLE}" >&2
+  exit 1
+fi
+STAGE="$(mktemp -d "${OUT_DIR}/.BuddyGateway-install.XXXXXX")"
+ditto --norsrc "${TMP_APP}" "${STAGE}/BuddyGateway.app"
+codesign --verify --deep "${STAGE}/BuddyGateway.app"
+if [[ -d "${APP_BUNDLE}" ]]; then
+  if [[ "$(plutil -extract CFBundleIdentifier raw "${APP_BUNDLE}/Contents/Info.plist")" != com.hdc.buddygateway ]]; then
+    echo "ERROR: 目标应用标识不匹配，已停止替换。" >&2
+    exit 1
+  fi
+  mv "${APP_BUNDLE}" "${STAGE}/previous.app"
+fi
+if ! mv "${STAGE}/BuddyGateway.app" "${APP_BUNDLE}"; then
+  if [[ -d "${STAGE}/previous.app" ]]; then
+    mv "${STAGE}/previous.app" "${APP_BUNDLE}"
+  fi
+  exit 1
+fi
+rm -rf "${STAGE}" "${TMP_APP}"
 
 echo
 echo "==> Done: ${APP_BUNDLE}"

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"buddy-gateway/internal/auth"
@@ -158,9 +159,9 @@ func TestRoutingAndPrefix(t *testing.T) {
 }
 
 func TestThreeProtocolsAndMediaSearch(t *testing.T) {
-	var lastAuthHeader string
+	var lastAuthHeader atomic.Value
 	mock := func(w http.ResponseWriter, r *http.Request) {
-		lastAuthHeader = r.Header.Get("Authorization")
+		lastAuthHeader.Store(r.Header.Get("Authorization"))
 		switch r.URL.Path {
 		case "/v2/chat/completions":
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -223,8 +224,8 @@ func TestThreeProtocolsAndMediaSearch(t *testing.T) {
 		b, _ := io.ReadAll(r1.Body)
 		t.Fatalf("openai chat failed %d: %s", r1.StatusCode, b)
 	}
-	if lastAuthHeader != "Bearer wb-token" {
-		t.Fatalf("expected wb-token, got %s", lastAuthHeader)
+	if lastAuthHeader.Load() != "Bearer wb-token" {
+		t.Fatalf("expected wb-token, got %s", lastAuthHeader.Load())
 	}
 	var chatOut map[string]any
 	_ = json.NewDecoder(r1.Body).Decode(&chatOut)
@@ -240,8 +241,8 @@ func TestThreeProtocolsAndMediaSearch(t *testing.T) {
 	if r2.StatusCode != 200 {
 		t.Fatalf("responses status %d", r2.StatusCode)
 	}
-	if lastAuthHeader != "Bearer cb-token" {
-		t.Fatalf("expected cb-token, got %s", lastAuthHeader)
+	if lastAuthHeader.Load() != "Bearer cb-token" {
+		t.Fatalf("expected cb-token, got %s", lastAuthHeader.Load())
 	}
 	rawR2, _ := io.ReadAll(r2.Body)
 	sR2 := string(rawR2)
@@ -375,7 +376,10 @@ func TestChannelIsolation(t *testing.T) {
 	// Channel-specific /models lists only that channel's usable models.
 	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/workbuddy/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer sk-test-wb")
-	rm, _ := http.DefaultClient.Do(req)
+	rm, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer rm.Body.Close()
 	var ml struct {
 		Data []struct {
@@ -396,7 +400,10 @@ func TestChannelIsolation(t *testing.T) {
 	// WorkBuddy AI /models exposes all non-excluded models on that channel (e.g. both gpt-6-astra and deepseek-v4.1-flash).
 	reqAI, _ := http.NewRequest(http.MethodGet, ts.URL+"/workbuddy-ai/v1/models", nil)
 	reqAI.Header.Set("Authorization", "Bearer sk-test-ai")
-	rmAI, _ := http.DefaultClient.Do(reqAI)
+	rmAI, err := http.DefaultClient.Do(reqAI)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer rmAI.Body.Close()
 	var mlAI struct {
 		Data []struct {
@@ -411,14 +418,20 @@ func TestChannelIsolation(t *testing.T) {
 	// CORS allows localhost origins and blocks arbitrary external origins.
 	reqLocal, _ := http.NewRequest(http.MethodGet, ts.URL+"/health", nil)
 	reqLocal.Header.Set("Origin", "http://localhost:3000")
-	rLocal, _ := http.DefaultClient.Do(reqLocal)
+	rLocal, err := http.DefaultClient.Do(reqLocal)
+	if err != nil {
+		t.Fatal(err)
+	}
 	rLocal.Body.Close()
 	if got := rLocal.Header.Get("Access-Control-Allow-Origin"); got != "http://localhost:3000" {
 		t.Fatalf("expected local origin CORS header, got %q", got)
 	}
 	reqEvil, _ := http.NewRequest(http.MethodGet, ts.URL+"/health", nil)
 	reqEvil.Header.Set("Origin", "https://evil.example")
-	rEvil, _ := http.DefaultClient.Do(reqEvil)
+	rEvil, err := http.DefaultClient.Do(reqEvil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	rEvil.Body.Close()
 	if got := rEvil.Header.Get("Access-Control-Allow-Origin"); got != "" {
 		t.Fatalf("expected no CORS header for external origin, got %q", got)
