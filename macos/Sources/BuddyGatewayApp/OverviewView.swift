@@ -21,29 +21,6 @@ struct OverviewView: View {
         var id: String { "\(product):\(model.id)" }
     }
 
-    private var totalChatModels: Int {
-        guard let cm = state.channelModels else {
-            let st = state.status
-            return (st?.workbuddyModels ?? 0) + (st?.codebuddyModels ?? 0) + (st?.qwenworkModels ?? 0)
-        }
-        return cm.workbuddy.chatTotal + cm.workbuddyAi.chatTotal + cm.qwenwork.chatTotal
-    }
-
-    private var totalMediaModels: Int {
-        guard let cm = state.channelModels else {
-            let st = state.status
-            return (st?.workbuddyMedia ?? 0) + (st?.codebuddyMedia ?? 0) + (st?.qwenworkMedia ?? 0)
-        }
-        return cm.workbuddy.mediaTotal + cm.workbuddyAi.mediaTotal + cm.qwenwork.mediaTotal
-    }
-
-    private var successRateText: String {
-        guard let st = state.status, st.totalRequests > 0 else { return "暂无调用" }
-        let pct = Double(st.successRequests) / Double(st.totalRequests) * 100.0
-        let tokens = st.totalPromptTokens + st.totalOutputTokens
-        return String(format: "成功率 %.0f%% · %@ tok", pct, formatTokenCount(tokens))
-    }
-
     private var actionItems: [ActionItem] {
         var items: [ActionItem] = []
 
@@ -88,7 +65,7 @@ struct OverviewView: View {
                 items.append(ActionItem(
                     id: "exhausted-\(acc.id)",
                     title: "\(productLabel) · \(acc.label)",
-                    subtitle: "当前账户积分为 0，请求会失败并触发客户端重试限流。",
+                    subtitle: "该账号暂无可用积分，调度时会优先选择其他可用账号。",
                     tone: .danger,
                     badge: "额度耗尽",
                     buttonTitle: "查看渠道",
@@ -144,9 +121,9 @@ struct OverviewView: View {
                     globalSearchSection
                 }
 
-                statsGrid
+                runtimeStatusCard
                 actionRequiredCard
-                channelsOverviewSection
+                UsageDashboard()
             }
             .padding(20)
         }
@@ -159,7 +136,7 @@ struct OverviewView: View {
                 Text("网关总览")
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(BGTheme.textPrimary)
-                Text("三渠道账号健康、模型可用性与本机代理运行状态")
+                Text("账号健康与本机代理运行状态")
                     .font(.system(size: 12))
                     .foregroundStyle(BGTheme.textSecondary)
             }
@@ -227,82 +204,170 @@ struct OverviewView: View {
         }
     }
 
-    private var statsGrid: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4), spacing: 12) {
-            if state.isInitialLoading && state.status == nil {
-                ForEach(0..<4, id: \.self) { _ in
-                    BGCard(padding: 14) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            BGSkeleton(height: 18)
-                            BGSkeleton(height: 24)
-                            BGSkeleton(height: 12)
-                        }
+    @ViewBuilder
+    private var runtimeStatusCard: some View {
+        if state.isInitialLoading && state.status == nil {
+            BGCard(padding: 16) {
+                HStack(spacing: 18) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        BGSkeleton(height: 18)
+                        BGSkeleton(height: 24)
+                        BGSkeleton(height: 12)
+                    }
+                    Divider().frame(height: 58)
+                    VStack(alignment: .leading, spacing: 10) {
+                        BGSkeleton(height: 18)
+                        BGSkeleton(height: 24)
+                        BGSkeleton(height: 12)
                     }
                 }
-            } else {
-                let enabledCount = state.accounts.filter { $0.enabled }.count
-                let issueCount = state.accounts.filter { $0.enabled && ($0.needsRelogin || $0.isExhausted) }.count
-                BGStatTile(
-                    icon: "person.2.fill",
-                    title: "已配置账号",
-                    value: "\(state.accounts.count)",
-                    hint: issueCount > 0 ? "已启用 \(enabledCount) · \(issueCount) 个需注意" : "已启用 \(enabledCount) · 全部正常",
-                    tint: issueCount > 0 ? BGTheme.danger : BGTheme.primary,
-                    statusDot: issueCount > 0 ? BGTheme.danger : BGTheme.success
-                )
+            }
+        } else {
+            BGCard(padding: 16) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 18) {
+                        accountsSummaryPane
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Divider()
+                            .overlay(BGTheme.border)
+                            .frame(height: 64)
+                        proxySummaryPane
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
 
-                BGStatTile(
-                    icon: "cpu.fill",
-                    title: "可用模型",
-                    value: "\(totalChatModels + totalMediaModels)",
-                    hint: "对话 \(totalChatModels) · 媒体 \(totalMediaModels)",
-                    tint: BGTheme.channelColor("workbuddy")
-                )
-
-                BGStatTile(
-                    icon: "waveform.path.ecg",
-                    title: "累计请求",
-                    value: "\(state.status?.totalRequests ?? 0)",
-                    hint: successRateText,
-                    tint: BGTheme.channelColor("codebuddy")
-                )
-
-                let running = state.status?.running == true && state.coreConnected
-                BGStatTile(
-                    icon: "network",
-                    title: "本机代理",
-                    value: !state.coreConnected ? "连接中" : (running ? "运行中" : "已停止"),
-                    hint: state.status.map { "\($0.config.host):\($0.config.port) · \(Int($0.memoryMB.rounded())) MB · \($0.formattedUptime)" } ?? "等待内核启动",
-                    tint: running ? BGTheme.success : BGTheme.warning,
-                    statusDot: !state.coreConnected ? BGTheme.textTertiary : (running ? BGTheme.success : BGTheme.warning)
-                )
+                    VStack(alignment: .leading, spacing: 14) {
+                        accountsSummaryPane
+                        Divider().overlay(BGTheme.border)
+                        proxySummaryPane
+                    }
+                }
             }
         }
     }
 
-    private var actionRequiredCard: some View {
-        BGCard(padding: 16, accentBorder: actionItems.isEmpty ? nil : BGTheme.danger.opacity(0.32)) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Label("待处理提醒", systemImage: actionItems.isEmpty ? "checkmark.shield" : "exclamationmark.triangle.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(actionItems.isEmpty ? BGTheme.textPrimary : BGTheme.danger)
-                    Spacer()
-                    if !actionItems.isEmpty {
-                        BGBadge(text: "\(actionItems.count) 项待处理", tone: .danger)
-                    } else {
-                        BGBadge(text: "健康", tone: .success)
-                    }
-                }
+    private var accountsSummaryPane: some View {
+        let enabledCount = state.accounts.filter { $0.enabled }.count
+        let issueCount = state.accounts.filter { $0.enabled && ($0.needsRelogin || $0.isExhausted) }.count
+        let tint = issueCount > 0 ? BGTheme.danger : BGTheme.primary
+        let statusTone: BGBadgeTone = state.accounts.isEmpty ? .neutral : (issueCount > 0 ? .danger : .success)
+        let statusText = state.accounts.isEmpty ? "未登录" : (issueCount > 0 ? "\(issueCount) 个需注意" : "全部正常")
 
-                if actionItems.isEmpty {
-                    BGEmptyState(
-                        icon: "checkmark.circle",
-                        title: "一切正常",
-                        message: "所有已启用渠道与代理服务均处于可用状态，暂无需要处理的问题。",
-                        iconTint: BGTheme.success
-                    )
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "person.2.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 26, height: 26)
+                    .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Text("已配置账号")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(BGTheme.textSecondary)
+                BGBadge(text: statusText, tone: statusTone)
+                Spacer()
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text("\(state.accounts.count)")
+                    .font(.system(size: 24, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(BGTheme.textPrimary)
+                Text("已启用 \(enabledCount)")
+                    .font(.system(size: 12))
+                    .foregroundStyle(BGTheme.textSecondary)
+                Spacer(minLength: 6)
+                HStack(spacing: 6) {
+                    channelAccountChip("workbuddy", label: "WB", tab: .workbuddy, accounts: state.workbuddyAccounts)
+                    channelAccountChip("codebuddy", label: "AI", tab: .codebuddy, accounts: state.codebuddyAccounts)
+                    channelAccountChip("qwenwork", label: "QW", tab: .qwenwork, accounts: state.qwenworkAccounts)
+                }
+            }
+        }
+    }
+
+    private func channelAccountChip(_ product: String, label: String, tab: SidebarItem, accounts: [AccountInfo]) -> some View {
+        let enabled = accounts.filter { $0.enabled }.count
+        let color = BGTheme.channelColor(product)
+        return Button {
+            state.selectTab(tab)
+        } label: {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(color)
+                    .frame(width: 6, height: 6)
+                Text("\(label) \(enabled)/\(accounts.count)")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(BGTheme.textSecondary)
+            }
+            .padding(.horizontal, 7)
+            .frame(height: 22)
+            .background(BGTheme.surfaceSunken, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(BGTheme.border, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .help("进入 \(AppState.productLabel(product)) 渠道页")
+    }
+
+    private var proxySummaryPane: some View {
+        let running = state.status?.running == true && state.coreConnected
+        let tint = !state.coreConnected ? BGTheme.textTertiary : (running ? BGTheme.success : BGTheme.warning)
+        let badgeTone: BGBadgeTone = !state.coreConnected ? .neutral : (running ? .success : .warning)
+        let badgeText = !state.coreConnected ? "连接中" : (running ? "运行中" : "已停止")
+        let addrText = state.status.map { "\($0.config.host):\($0.config.port)" } ?? "127.0.0.1:8787"
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "network")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 26, height: 26)
+                    .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Text("本机代理")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(BGTheme.textSecondary)
+                BGBadge(text: badgeText, tone: badgeTone)
+                Spacer()
+                Button(running ? "停止" : "启动") {
+                    Task { await state.toggleProxy() }
+                }
+                .buttonStyle(BGButtonStyle(variant: running ? .outline : .primary, size: .xs))
+                .disabled(!state.coreConnected)
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(addrText)
+                    .font(.system(size: 18, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(BGTheme.textPrimary)
+                    .textSelection(.enabled)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                BGCopyButton(text: "http://\(addrText)", toast: "已复制本机代理地址")
+                Spacer(minLength: 6)
+                if let st = state.status {
+                    Text("\(Int(st.memoryMB.rounded())) MB · 运行 \(st.formattedUptime)")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(BGTheme.textTertiary)
+                        .lineLimit(1)
                 } else {
+                    Text("等待内核启动")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(BGTheme.textTertiary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var actionRequiredCard: some View {
+        if !actionItems.isEmpty {
+            BGCard(padding: 16, accentBorder: BGTheme.danger.opacity(0.32)) {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Label("待处理提醒", systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(BGTheme.danger)
+                        Spacer()
+                        BGBadge(text: "\(actionItems.count) 项待处理", tone: .danger)
+                    }
                     VStack(spacing: 8) {
                         ForEach(actionItems) { item in
                             HStack(spacing: 12) {
@@ -330,114 +395,6 @@ struct OverviewView: View {
         }
     }
 
-    private var channelsOverviewSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("三渠道状态")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(BGTheme.textPrimary)
-
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3), spacing: 12) {
-                channelSummaryCard(
-                    product: "workbuddy",
-                    tab: .workbuddy,
-                    accounts: state.workbuddyAccounts,
-                    models: state.channelModels?.workbuddy,
-                    desc: "腾讯国内站 · 独立 API /workbuddy/v1"
-                )
-                channelSummaryCard(
-                    product: "codebuddy",
-                    tab: .codebuddy,
-                    accounts: state.codebuddyAccounts,
-                    models: state.channelModels?.workbuddyAi,
-                    desc: "腾讯国际站 · 独立 API /workbuddy-ai/v1"
-                )
-                channelSummaryCard(
-                    product: "qwenwork",
-                    tab: .qwenwork,
-                    accounts: state.qwenworkAccounts,
-                    models: state.channelModels?.qwenwork,
-                    desc: "阿里云千问办公 · 独立 API /qwenwork/v1"
-                )
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func channelSummaryCard(
-        product: String,
-        tab: SidebarItem,
-        accounts: [AccountInfo],
-        models: ChannelModels?,
-        desc: String
-    ) -> some View {
-        let color = BGTheme.channelColor(product)
-        let hasIssue = accounts.contains { $0.enabled && ($0.needsRelogin || $0.isExhausted) }
-        let enabledCount = accounts.filter { $0.enabled }.count
-        let statusTone: BGBadgeTone = accounts.isEmpty ? .neutral : (hasIssue ? .danger : .success)
-        let statusText = accounts.isEmpty ? "未登录" : (hasIssue ? "需关注" : "正常")
-
-        Button {
-            state.selectTab(tab)
-        } label: {
-            BGCard(padding: 14, accentBorder: hasIssue ? BGTheme.danger.opacity(0.35) : nil) {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 10) {
-                        Image(systemName: BGTheme.channelIcon(product))
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(color)
-                            .frame(width: 30, height: 30)
-                            .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(AppState.productLabel(product))
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(BGTheme.textPrimary)
-                            Text(desc)
-                                .font(.system(size: 11))
-                                .foregroundStyle(BGTheme.textTertiary)
-                                .lineLimit(1)
-                        }
-                        Spacer()
-                        BGBadge(text: statusText, tone: statusTone)
-                    }
-
-                    Divider().overlay(BGTheme.border)
-
-                    HStack {
-                        Label("\(enabledCount)/\(accounts.count) 账号", systemImage: "person.fill")
-                        Spacer()
-                        Label("\(models?.chatTotal ?? 0) 对话 · \(models?.mediaTotal ?? 0) 媒体", systemImage: "cube")
-                    }
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(BGTheme.textSecondary)
-
-                    HStack {
-                        Text(creditsSummary(accounts))
-                            .font(.system(size: 11))
-                            .foregroundStyle(hasIssue ? BGTheme.danger : BGTheme.textTertiary)
-                            .lineLimit(1)
-                        Spacer()
-                        HStack(spacing: 3) {
-                            Text("管理")
-                            Image(systemName: "chevron.right")
-                        }
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(color)
-                    }
-                }
-            }
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func creditsSummary(_ accounts: [AccountInfo]) -> String {
-        guard let first = accounts.first(where: { $0.enabled }) ?? accounts.first else {
-            return "点击前往扫码登录"
-        }
-        if first.needsRelogin { return "登录已失效，需重新登录" }
-        if first.isExhausted { return "积分已耗尽" }
-        return "积分: \(first.credits.displayText)"
-    }
-
     private func tabForProduct(_ product: String) -> SidebarItem {
         switch product {
         case "workbuddy": return .workbuddy
@@ -445,15 +402,5 @@ struct OverviewView: View {
         case "qwenwork": return .qwenwork
         default: return .overview
         }
-    }
-
-    private func formatTokenCount(_ count: Int64) -> String {
-        if count >= 1_000_000 {
-            return String(format: "%.1fM", Double(count) / 1_000_000.0)
-        }
-        if count >= 1_000 {
-            return String(format: "%.1fK", Double(count) / 1_000.0)
-        }
-        return "\(count)"
     }
 }

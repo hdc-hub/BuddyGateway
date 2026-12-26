@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -114,16 +115,17 @@ func DefaultDataDir() string {
 // Config is persisted in <DataDir>/config.json (0600).
 // Each channel owns an independent API key; the unified /v1 entry has been retired.
 type Config struct {
-	Host              string            `json:"host"`
-	Port              int               `json:"port"`
-	APIKey            string            `json:"apiKey,omitempty"` // legacy unified key (unused, kept for config compatibility)
-	WorkBuddyAPIKey   string            `json:"workbuddyApiKey"`
-	WorkBuddyAIAPIKey string            `json:"workbuddyAiApiKey"`
-	QwenWorkAPIKey    string            `json:"qwenworkApiKey,omitempty"`
-	RequireAPIKey     bool              `json:"requireApiKey"`
-	Desensitize       bool              `json:"desensitize"`
-	RouteOverrides    map[string]string `json:"routeOverrides"` // kept for per-channel account overrides
-	DefaultImageMode  string            `json:"defaultImageModel,omitempty"`
+	Schedules         map[string]Schedule `json:"schedules,omitempty"`
+	Host              string              `json:"host"`
+	Port              int                 `json:"port"`
+	APIKey            string              `json:"apiKey,omitempty"` // legacy unified key (unused, kept for config compatibility)
+	WorkBuddyAPIKey   string              `json:"workbuddyApiKey"`
+	WorkBuddyAIAPIKey string              `json:"workbuddyAiApiKey"`
+	QwenWorkAPIKey    string              `json:"qwenworkApiKey,omitempty"`
+	RequireAPIKey     bool                `json:"requireApiKey"`
+	Desensitize       bool                `json:"desensitize"`
+	RouteOverrides    map[string]string   `json:"routeOverrides"` // kept for per-channel account overrides
+	DefaultImageMode  string              `json:"defaultImageModel,omitempty"`
 }
 
 func NewChannelAPIKey(prefix string) string {
@@ -438,33 +440,61 @@ func (s *Store) ModelStatusFor(accountID, modelID string) ModelStatus {
 	return s.modelStatus[accountID][modelID]
 }
 
-// SetModelStatus persists one probe result.
-func (s *Store) SetModelStatus(accountID, modelID string, st ModelStatus) error {
+// Publish probe snapshots only after successful persistence.
+func (s *Store) editStatuses(update func(map[string]map[string]ModelStatus)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.modelStatus[accountID] == nil {
-		s.modelStatus[accountID] = map[string]ModelStatus{}
+	next := maps.Clone(s.modelStatus)
+	update(next)
+	if err := atomicWriteJSON(s.statusPath, next); err != nil {
+		return err
 	}
-	s.modelStatus[accountID][modelID] = st
-	return atomicWriteJSON(s.statusPath, s.modelStatus)
+	s.modelStatus = next
+	return nil
 }
 
-// ClearModelStatuses removes all probe results for an account (or all accounts when empty).
-func (s *Store) ClearModelStatuses(accountID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if accountID == "" {
-		s.modelStatus = map[string]map[string]ModelStatus{}
-	} else {
-		delete(s.modelStatus, accountID)
+func (s *Store) SetModelStatus(accountID, modelID string, st ModelStatus) error {
+	return s.SaveProbes(map[string]map[string]ModelStatus{accountID: {modelID: st}})
+}
+func (s *Store) SaveProbes(batch map[string]map[string]ModelStatus) error {
+	return s.editStatuses(func(next map[string]map[string]ModelStatus) {
+		for id, changes := range batch {
+			m := maps.Clone(next[id])
+			if m == nil {
+				m = map[string]ModelStatus{}
+			}
+			maps.Copy(m, changes)
+			next[id] = m
+		}
+	})
+}
+func (s *Store) ClearModelStatuses(id string) error {
+	return s.editStatuses(func(next map[string]map[string]ModelStatus) {
+		if id == "" {
+			clear(next)
+		} else {
+			delete(next, id)
+		}
+	})
+}
+func (s *Store) ClearProductModelStatuses(product string) error {
+	if !IsKnownProduct(product) {
+		return fmt.Errorf("unknown product")
 	}
-	return atomicWriteJSON(s.statusPath, s.modelStatus)
+	return s.editStatuses(func(next map[string]map[string]ModelStatus) {
+		for _, a := range s.accounts {
+			if a.Product == NormalizeProduct(product) {
+				delete(next, a.ID)
+			}
+		}
+	})
 }
 
 func (s *Store) Config() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	cp := s.cfg
+	cp.Schedules = cloneSchedules(s.cfg.Schedules)
 	cp.RouteOverrides = make(map[string]string, len(s.cfg.RouteOverrides))
 	for k, v := range s.cfg.RouteOverrides {
 		cp.RouteOverrides[k] = v
@@ -476,6 +506,7 @@ func (s *Store) UpdateConfig(fn func(*Config)) (Config, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := s.cfg
+	next.Schedules = cloneSchedules(s.cfg.Schedules)
 	next.RouteOverrides = make(map[string]string, len(s.cfg.RouteOverrides))
 	for k, v := range s.cfg.RouteOverrides {
 		next.RouteOverrides[k] = v
@@ -519,6 +550,13 @@ func (s *Store) GetAccount(id string) (Account, bool) {
 }
 
 func (s *Store) UpsertAccount(acc Account) (Account, error) {
+	saved, _, err := s.SaveLogin(acc, false)
+	return saved, err
+}
+
+// SaveLogin reports creation under the same lock as deduplication and the
+// durable write. Never publish a new login if persistence failed.
+func (s *Store) SaveLogin(acc Account, keepLabel bool) (saved Account, created bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	acc.Product = NormalizeProduct(acc.Product)
@@ -536,6 +574,7 @@ func (s *Store) UpsertAccount(acc Account) (Account, error) {
 	}
 
 	// Deduplicate by (product, site, userId) if userId is present.
+	next := append([]Account(nil), s.accounts...)
 	replaced := false
 	for i := range s.accounts {
 		if s.accounts[i].ID == acc.ID ||
@@ -547,18 +586,22 @@ func (s *Store) UpsertAccount(acc Account) (Account, error) {
 				acc.ModelsUpdatedAt = s.accounts[i].ModelsUpdatedAt
 				acc.ModelsSource = s.accounts[i].ModelsSource
 			}
-			s.accounts[i] = cloneAccount(acc)
+			if keepLabel && s.accounts[i].Label != "" {
+				acc.Label = s.accounts[i].Label
+			}
+			next[i] = cloneAccount(acc)
 			replaced = true
 			break
 		}
 	}
 	if !replaced {
-		s.accounts = append(s.accounts, cloneAccount(acc))
+		next = append(next, cloneAccount(acc))
 	}
-	if err := atomicWriteJSON(s.accountsPath, s.accounts); err != nil {
-		return Account{}, err
+	if err := atomicWriteJSON(s.accountsPath, next); err != nil {
+		return Account{}, false, err
 	}
-	return cloneAccount(acc), nil
+	s.accounts = next
+	return cloneAccount(acc), !replaced, nil
 }
 
 func (s *Store) UpdateAccount(id string, fn func(*Account)) (Account, bool, error) {
@@ -597,10 +640,15 @@ func (s *Store) DeleteAccount(id string) (bool, error) {
 	if idx < 0 {
 		return false, nil
 	}
-	s.accounts = append(s.accounts[:idx], s.accounts[idx+1:]...)
-	if err := atomicWriteJSON(s.accountsPath, s.accounts); err != nil {
+	next := append([]Account(nil), s.accounts[:idx]...)
+	next = append(next, s.accounts[idx+1:]...)
+	if next == nil {
+		next = []Account{}
+	}
+	if err := atomicWriteJSON(s.accountsPath, next); err != nil {
 		return false, err
 	}
+	s.accounts = next
 	return true, nil
 }
 

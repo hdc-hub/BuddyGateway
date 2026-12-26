@@ -76,7 +76,7 @@ echo "==> 1/3 Building Go core (buddy-core)..."
 mkdir -p "${BUILD_DIR}/go-cache" "${BUILD_DIR}/go-mod" "${BUILD_DIR}/swiftpm-cache"
 cd "${ROOT}/core"
 GOCACHE="${BUILD_DIR}/go-cache" GOMODCACHE="${BUILD_DIR}/go-mod" \
-  CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
+  CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 \
   go build -trimpath -ldflags="-s -w" -o "${CORE_BIN}" ./cmd/buddy-core
 
 echo "==> 2/3 Building SwiftUI macOS App..."
@@ -131,7 +131,7 @@ cat > "${TMP_APP}/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.1.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
@@ -142,9 +142,19 @@ cat > "${TMP_APP}/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+# Identify the exact inputs even for a local build with uncommitted edits.
+REV="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo local)"
+if [[ "$REV" != local && -n "$(git -C "$ROOT" --no-optional-locks status --porcelain -- core macos scripts)" ]]; then
+  REV="$REV+local"
+fi
+DIGEST="$(cd "$ROOT" && find core macos/Sources macos/Resources scripts macos/Package.swift -type f ! -name '.DS_Store' -print | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$f"; done | shasum -a 256 | cut -c1-10)"
+plutil -replace CFBundleVersion -string "$(date -u +%Y%m%d%H%M%S)" "$TMP_APP/Contents/Info.plist"
+plutil -insert BuildTime -string "$(date '+%Y-%m-%d %H:%M %Z')" "$TMP_APP/Contents/Info.plist"
+plutil -insert SourceRevision -string "$REV · $DIGEST" "$TMP_APP/Contents/Info.plist"
+
 # Ad-hoc sign so macOS Gatekeeper / local launch runs smoothly.
 codesign --force --deep --sign - "${TMP_APP}"
-codesign --verify --deep "${TMP_APP}"
+codesign --verify --deep --strict "${TMP_APP}"
 
 # Keep the existing app intact until the staged copy passes verification.
 if [[ -L "${APP_BUNDLE}" || ( -e "${APP_BUNDLE}" && ! -d "${APP_BUNDLE}/Contents" ) ]]; then
@@ -153,13 +163,19 @@ if [[ -L "${APP_BUNDLE}" || ( -e "${APP_BUNDLE}" && ! -d "${APP_BUNDLE}/Contents
 fi
 STAGE="$(mktemp -d "${OUT_DIR}/.BuddyGateway-install.XXXXXX")"
 ditto --norsrc "${TMP_APP}" "${STAGE}/BuddyGateway.app"
-codesign --verify --deep "${STAGE}/BuddyGateway.app"
+codesign --verify --deep --strict "${STAGE}/BuddyGateway.app"
 if [[ -d "${APP_BUNDLE}" ]]; then
   if [[ "$(plutil -extract CFBundleIdentifier raw "${APP_BUNDLE}/Contents/Info.plist")" != com.hdc.buddygateway ]]; then
     echo "ERROR: 目标应用标识不匹配，已停止替换。" >&2
     exit 1
   fi
-  mv "${APP_BUNDLE}" "${STAGE}/previous.app"
+  BACKUPS="$OUT_DIR/.BuddyGateway-backups"
+  mkdir -p "$BACKUPS"
+  BACKUP="$(mktemp "$BACKUPS/previous.XXXXXXXX")"
+  ditto -c -k --keepParent --norsrc "$APP_BUNDLE" "$BACKUP"
+  unzip -tq "$BACKUP"
+  mv "$BACKUP" "$BACKUPS/previous.zip"
+  mv "$APP_BUNDLE" "$STAGE/previous.app"
 fi
 if ! mv "${STAGE}/BuddyGateway.app" "${APP_BUNDLE}"; then
   if [[ -d "${STAGE}/previous.app" ]]; then

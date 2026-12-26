@@ -51,31 +51,6 @@ struct MainWindowView: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(BGTheme.textPrimary)
                 }
-
-                Menu {
-                    ForEach(SidebarItem.allCases) { item in
-                        Button {
-                            state.selectTab(item)
-                        } label: {
-                            Label(item.rawValue, systemImage: item.icon)
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(state.selectedTab.rawValue)
-                            .font(.system(size: 12, weight: .medium))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
-                    }
-                    .foregroundStyle(BGTheme.textSecondary)
-                    .padding(.horizontal, 8)
-                    .frame(height: 26)
-                    .background(BGTheme.surfaceSunken, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(BGTheme.border, lineWidth: 1))
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("快速切换页面")
             }
 
             Spacer(minLength: 8)
@@ -85,7 +60,7 @@ struct MainWindowView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 12))
                     .foregroundStyle(BGTheme.textTertiary)
-                TextField("搜索模型、日志或渠道... (⌘F)", text: $state.globalSearchQuery)
+                TextField("搜索模型或渠道... (⌘F)", text: $state.globalSearchQuery)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .focused($searchFocused)
@@ -115,6 +90,7 @@ struct MainWindowView: View {
                 BGRunPill(
                     running: state.status?.running == true,
                     coreConnected: state.coreConnected,
+                    compact: true,
                     action: { Task { await state.toggleProxy() } }
                 )
 
@@ -131,53 +107,11 @@ struct MainWindowView: View {
                 .buttonStyle(BGButtonStyle(variant: .outline, size: .sm))
                 .disabled(state.isRefreshing)
                 .help("立即刷新全部状态 (⌘R)")
-
-                Menu {
-                    ForEach(ThemePreference.allCases) { option in
-                        Button {
-                            state.setTheme(option)
-                        } label: {
-                            HStack {
-                                Text(option.rawValue)
-                                if state.theme == option {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    Image(systemName: themeIcon)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(BGTheme.textSecondary)
-                        .frame(width: 28, height: 28)
-                        .background(BGTheme.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(BGTheme.border, lineWidth: 1))
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("切换外观主题")
-
-                Button {
-                    state.selectTab(.setup)
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .buttonStyle(BGButtonStyle(variant: state.selectedTab == .setup ? .primary : .outline, size: .sm))
-                .help("客户端接入与网关设置")
             }
         }
         .padding(.horizontal, 14)
         .frame(height: 48)
         .background(BGTheme.surface)
-    }
-
-    private var themeIcon: String {
-        switch state.theme {
-        case .system: return "circle.lefthalf.filled"
-        case .light: return "sun.max"
-        case .dark: return "moon"
-        }
     }
 
     // MARK: - Collapsible Sidebar
@@ -223,22 +157,8 @@ struct MainWindowView: View {
 
                     sidebarSection(title: "网关管理") {
                         sidebarItemButton(
-                            .routing,
-                            badgeCount: state.status?.mergedModels,
-                            badgeDanger: false,
-                            statusDot: nil,
-                            accent: BGTheme.primary
-                        )
-                        sidebarItemButton(
                             .setup,
                             badgeCount: nil,
-                            badgeDanger: false,
-                            statusDot: nil,
-                            accent: BGTheme.textSecondary
-                        )
-                        sidebarItemButton(
-                            .logs,
-                            badgeCount: state.logs.isEmpty ? nil : state.logs.count,
                             badgeDanger: false,
                             statusDot: nil,
                             accent: BGTheme.textSecondary
@@ -248,6 +168,20 @@ struct MainWindowView: View {
                 .padding(.horizontal, collapsed ? 8 : 10)
                 .padding(.vertical, 12)
             }
+
+            // 设置入口固定在侧边栏最下方、状态页脚上方
+            VStack(alignment: .leading, spacing: 0) {
+                sidebarItemButton(
+                    .settings,
+                    badgeCount: nil,
+                    badgeDanger: false,
+                    statusDot: nil,
+                    accent: BGTheme.textSecondary
+                )
+            }
+            .padding(.horizontal, collapsed ? 8 : 10)
+            .padding(.top, 6)
+            .padding(.bottom, 8)
 
             Rectangle().fill(BGTheme.border).frame(height: 1)
 
@@ -401,12 +335,10 @@ struct MainWindowView: View {
                     ChannelView(product: "codebuddy")
                 case .qwenwork:
                     ChannelView(product: "qwenwork")
-                case .routing:
-                    RoutingView()
                 case .setup:
                     SetupView()
-                case .logs:
-                    LogsView()
+                case .settings:
+                    SettingsView()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

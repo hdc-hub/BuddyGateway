@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -36,6 +37,14 @@ func main() {
 	upClient := upstream.NewClient()
 	rtr := router.New(store, authClient, upClient)
 	logs := server.NewLogRing(config.MaxLogEntries)
+	if err := logs.OpenUsage(filepath.Join(store.DataDir(), "usage.db")); err != nil {
+		log.Printf("usage statistics unavailable: %v", err)
+	}
+	defer func() {
+		if err := logs.CloseUsage(); err != nil {
+			log.Printf("usage flush: %v", err)
+		}
+	}()
 
 	proxySrv := server.NewProxyServer(rtr, logs)
 	adminSrv := server.NewAdminServer(proxySrv, socket)
@@ -57,11 +66,22 @@ func main() {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	<-sigCh
+	sample := time.NewTicker(time.Minute)
+	defer sample.Stop()
+loop:
+	for {
+		select {
+		case <-sigCh:
+			break loop
+		case <-sample.C:
+			logs.CaptureBalances(store.Accounts())
+		}
+	}
 
 	cancel()
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutCancel()
 	_ = proxySrv.Stop(shutCtx)
 	_ = adminSrv.Stop(shutCtx)
+	logs.CaptureBalances(store.Accounts())
 }

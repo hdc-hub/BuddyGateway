@@ -408,7 +408,7 @@ func (c *Client) qwenReadStream(body io.Reader, model string, started time.Time,
 		}
 		if u, ok := chunk["usage"].(map[string]any); ok {
 			parsed := parseUsage(u)
-			if parsed.PromptTokens > 0 || parsed.CompletionTokens > 0 || parsed.TotalTokens > 0 {
+			if (parsed.Reported && !res.Usage.Reported) || parsed.PromptTokens > 0 || parsed.CompletionTokens > 0 || parsed.TotalTokens > 0 {
 				res.Usage = parsed
 				if onEvent != nil {
 					uCopy := res.Usage

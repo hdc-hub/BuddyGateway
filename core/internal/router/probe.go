@@ -18,101 +18,164 @@ type ProbeOutcome struct {
 	LatencyMs  int64  `json:"latencyMs"`
 }
 
-// ProbeModels runs a tiny real request against each candidate chat model of a
-// channel (or a single model when onlyModel != ""), and persists the result.
-// It is manually triggered from the UI, never automatic.
-func (r *Router) ProbeModels(ctx context.Context, product, onlyModel string) ([]ProbeOutcome, error) {
-	product = config.NormalizeProduct(product)
+type ProbeProgress struct {
+	Total    int
+	Done     int
+	Success  int
+	Attempts int
+	Model    string
+}
 
-	// Refuse to probe a channel whose credits are exhausted: every request would
-	// fail with 14018 and pollute the status table.
-	var usableAccounts []config.Account
-	for _, acc := range r.Store.Accounts() {
-		if !acc.Enabled || acc.Product != product {
-			continue
-		}
-		if acc.Credits.Remaining != nil && *acc.Credits.Remaining <= 0 && !acc.Credits.Unlimited {
-			continue
-		}
-		usableAccounts = append(usableAccounts, acc)
-	}
-	if len(usableAccounts) == 0 {
-		return nil, fmt.Errorf("该渠道额度已耗尽或没有可用账号，无法探测；请充值后再试")
-	}
+type ProbeTask struct {
+	Model    string
+	Accounts []string
+}
 
-	var targets []struct {
-		acc   config.Account
-		model config.ModelInfo
-	}
-	for _, acc := range usableAccounts {
-		for _, m := range acc.Models {
-			if IsMediaModel(m) || IsExcludedForProduct(product, m) {
+// Re-probing ignores stale probe outcomes. Live account and model eligibility still apply.
+func canProbe(a config.Account, m config.ModelInfo) bool {
+	status, _ := availability(a, m, config.ModelStatus{}, time.Now().UnixMilli())
+	return !IsMediaModel(m) && !IsExcludedForProduct(a.Product, m) && status != "unavailable"
+}
+
+func (r *Router) PlanProbe(product, only string, full bool) []ProbeTask {
+	policy := r.Store.Schedule(product)
+	ids := policy.Order
+	if policy.Mode != config.Balanced {
+		first := policy.Current
+		if policy.Mode == config.Manual {
+			first = policy.Primary
+		}
+		for i, id := range ids {
+			if id != first {
 				continue
 			}
-			if onlyModel != "" && !strings.EqualFold(m.ID, onlyModel) {
-				continue
+			if policy.Mode == config.Sequential {
+				ids = append(ids[i:], ids[:i]...)
+			} else {
+				copy(ids[1:i+1], ids[:i])
+				ids[0] = first
 			}
-			targets = append(targets, struct {
-				acc   config.Account
-				model config.ModelInfo
-			}{acc, m})
+			break
 		}
 	}
-	if len(targets) == 0 {
-		return nil, fmt.Errorf("no candidate models to probe for %s", product)
+	var tasks []ProbeTask
+	byModel := map[string]int{}
+	for _, id := range ids {
+		a, ok := r.Store.GetAccount(id)
+		if !ok || a.Product != product {
+			continue
+		}
+		seen := map[string]bool{}
+		for _, m := range a.Models {
+			if seen[m.ID] || !canProbe(a, m) || (only != "" && !strings.EqualFold(only, m.ID)) {
+				continue
+			}
+			seen[m.ID] = true
+			idx, exists := byModel[m.ID]
+			if !exists || full {
+				idx = len(tasks)
+				tasks = append(tasks, ProbeTask{Model: m.ID})
+				byModel[m.ID] = idx
+			}
+			tasks[idx].Accounts = append(tasks[idx].Accounts, id)
+		}
 	}
+	return tasks
+}
 
-	out := make([]ProbeOutcome, 0, len(targets))
-	for i, t := range targets {
+func (r *Router) ProbeModels(ctx context.Context, product, only string) ([]ProbeOutcome, error) {
+	return r.RunProbe(ctx, r.PlanProbe(product, only, false), func(ProbeProgress) {})
+}
+func (r *Router) RunProbe(ctx context.Context, tasks []ProbeTask, progress func(ProbeProgress)) ([]ProbeOutcome, error) {
+	if len(tasks) == 0 {
+		return nil, fmt.Errorf("当前没有可探测的账号和模型")
+	}
+	var out []ProbeOutcome
+	batch := map[string]map[string]config.ModelStatus{}
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		err := r.Store.SaveProbes(batch)
+		clear(batch)
+		return err
+	}
+	state := ProbeProgress{Total: len(tasks)}
+	for _, task := range tasks {
 		if ctx.Err() != nil {
 			break
 		}
-		// Throttle: avoid hammering the upstream and tripping rate limits.
-		if i > 0 {
-			select {
-			case <-ctx.Done():
-			case <-time.After(400 * time.Millisecond):
+		state.Model = task.Model
+		progress(state)
+		for _, id := range task.Accounts {
+			if ctx.Err() != nil {
+				break
 			}
-		}
-		acc := r.ensureFreshToken(ctx, t.acc)
-		started := time.Now()
-
-		effort := r.DefaultEffort(acc.ID, t.model.ID)
-		st, err := r.probeOne(ctx, acc, t.model.ID, effort)
-		// Some models reject the implicit/default reasoning effort with 11150;
-		// retry with a supported explicit effort before declaring them unusable.
-		if err != nil && strings.Contains(err.Error(), "11150") {
-			for _, alt := range []string{"high", "low"} {
-				if alt == effort {
+			a, ok := r.Store.GetAccount(id)
+			if !ok {
+				continue
+			}
+			m, ok := findAccountModel(a, task.Model)
+			if !ok || !canProbe(a, m) {
+				continue
+			}
+			if state.Attempts > 0 {
+				select {
+				case <-ctx.Done():
+					continue
+				case <-time.After(400 * time.Millisecond):
+				}
+			}
+			acc := r.ensureFreshToken(ctx, a)
+			start := time.Now()
+			effort := r.DefaultEffort(id, task.Model)
+			var st config.ModelStatus
+			var err error
+			for i, e := range []string{effort, "high", "low"} {
+				if i > 0 && e == effort {
 					continue
 				}
-				if st2, err2 := r.probeOne(ctx, acc, t.model.ID, alt); err2 == nil {
-					st, err = st2, nil
+				if ctx.Err() != nil {
+					break
+				}
+				state.Attempts++
+				progress(state)
+				st, err = r.probeOne(ctx, acc, task.Model, e)
+				if err == nil || !strings.Contains(err.Error(), "11150") {
 					break
 				}
 			}
-		}
-
-		if err != nil {
-			st = config.ModelStatus{
-				Available: false,
-				Reason:    classifyProbeError(err),
-				CheckedAt: time.Now().UnixMilli(),
-				Detail:    truncateStr(err.Error(), 200),
+			if ctx.Err() != nil {
+				break
+			}
+			if err != nil {
+				st = config.ModelStatus{Reason: classifyProbeError(err), CheckedAt: time.Now().UnixMilli()}
+			}
+			if batch[id] == nil {
+				batch[id] = map[string]config.ModelStatus{}
+			}
+			batch[id][task.Model] = st
+			status, label := probeDisplay(st)
+			out = append(out, ProbeOutcome{id, task.Model, status, label, time.Since(start).Milliseconds()})
+			if len(out)%10 == 0 {
+				if err := flush(); err != nil {
+					return out, err
+				}
+			}
+			if st.Available {
+				state.Success++
+				break
 			}
 		}
-		_ = r.Store.SetModelStatus(acc.ID, t.model.ID, st)
-
-		status, text := probeDisplay(st)
-		out = append(out, ProbeOutcome{
-			AccountID:  acc.ID,
-			ModelID:    t.model.ID,
-			Status:     status,
-			StatusText: text,
-			LatencyMs:  time.Since(started).Milliseconds(),
-		})
+		if ctx.Err() == nil {
+			state.Done++
+			progress(state)
+		}
 	}
-	return out, nil
+	if err := flush(); err != nil {
+		return out, err
+	}
+	return out, ctx.Err()
 }
 
 func (r *Router) probeOne(ctx context.Context, acc config.Account, modelID, effort string) (config.ModelStatus, error) {
@@ -177,4 +240,9 @@ func truncateStr(s string, max int) string {
 		return s
 	}
 	return s[:max] + "..."
+}
+
+func (r *Router) CanTest(a config.Account, model string) bool {
+	m, ok := findAccountModel(a, model)
+	return ok && canProbe(a, m)
 }

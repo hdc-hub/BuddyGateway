@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 
 // LogRing is a fixed-capacity in-memory circular log buffer.
 type LogRing struct {
+	usage   *UsageDB
 	mu      sync.RWMutex
 	entries []protocol.LogEntry
 	max     int
@@ -38,6 +40,29 @@ func NewLogRing(max int) *LogRing {
 }
 
 func (l *LogRing) Record(e protocol.LogEntry) {
+	if e.Timestamp == 0 {
+		e.Timestamp = time.Now().UnixMilli()
+	}
+	if e.Product == "" {
+		e.Product = protocol.ChannelFromPath(e.Path)
+	}
+	e.Error = safeDiagnostic(e.Error, e.Status)
+	e.UsageKnown = e.UsageKnown || e.PromptTokens > 0 || e.OutputTokens > 0
+	if l.usage != nil {
+		select {
+		case l.usage.queue <- e:
+		case <-l.usage.stop:
+		default:
+			// Bound backpressure so a broken disk cannot stall the proxy indefinitely.
+			select {
+			case l.usage.queue <- e:
+			case <-l.usage.stop:
+			case <-time.After(250 * time.Millisecond):
+				l.usage.dropped.Add(1)
+				log.Print("usage backlog full")
+			}
+		}
+	}
 	l.TotalRequests.Add(1)
 	if e.Status >= 200 && e.Status < 300 {
 		l.SuccessRequests.Add(1)
@@ -247,6 +272,43 @@ func (p *ProxyServer) Start() error {
 		p.listenErr = err.Error()
 		return err
 	}
+	p.serveLocked(ln, addr)
+	return nil
+}
+
+// Bind first. A failed bind or config write leaves the original listener intact.
+func (p *ProxyServer) configure(port *int, update func(*config.Config)) (config.Config, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	prev := p.Router.Store.Config()
+	var ln net.Listener
+	if port != nil && *port != prev.Port {
+		if *port < 1 || *port > 65535 {
+			return prev, fmt.Errorf("invalid port")
+		}
+		var err error
+		ln, err = net.Listen("tcp", fmt.Sprintf("%s:%d", prev.Host, *port))
+		if err != nil {
+			return prev, err
+		}
+	}
+	cfg, err := p.Router.Store.UpdateConfig(update)
+	if ln != nil {
+		if err != nil || !p.running {
+			ln.Close()
+		} else {
+			old := p.srv
+			p.serveLocked(ln, ln.Addr().String())
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				_ = old.Shutdown(ctx)
+			}()
+		}
+	}
+	return cfg, err
+}
+func (p *ProxyServer) serveLocked(ln net.Listener, addr string) {
 	srv := &http.Server{
 		Handler:           p.BuildHandler(),
 		ReadHeaderTimeout: 30 * time.Second,
@@ -269,7 +331,6 @@ func (p *ProxyServer) Start() error {
 		}
 		p.mu.Unlock()
 	}()
-	return nil
 }
 
 func (p *ProxyServer) Stop(ctx context.Context) error {

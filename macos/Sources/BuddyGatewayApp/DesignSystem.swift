@@ -467,6 +467,7 @@ struct BGCopyButton: View {
 struct BGRunPill: View {
     let running: Bool
     let coreConnected: Bool
+    var compact: Bool = false
     var action: (() -> Void)? = nil
 
     private var dotColor: Color {
@@ -475,6 +476,10 @@ struct BGRunPill: View {
     }
 
     private var labelText: String {
+        if compact {
+            if !coreConnected { return "连接中" }
+            return running ? "运行中" : "已停止"
+        }
         if !coreConnected { return "连接内核中" }
         return running ? "代理运行中" : "代理已停止"
     }
@@ -483,29 +488,29 @@ struct BGRunPill: View {
         Button {
             action?()
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: compact ? 5 : 6) {
                 ZStack {
                     if running && coreConnected {
                         Circle()
                             .fill(dotColor.opacity(0.32))
-                            .frame(width: 12, height: 12)
+                            .frame(width: compact ? 10 : 12, height: compact ? 10 : 12)
                     }
                     Circle()
                         .fill(dotColor)
-                        .frame(width: 7, height: 7)
+                        .frame(width: compact ? 6 : 7, height: compact ? 6 : 7)
                 }
                 Text(labelText)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(BGTheme.textPrimary)
+                    .font(.system(size: compact ? 11.5 : 12, weight: .medium))
+                    .foregroundStyle(compact ? BGTheme.textSecondary : BGTheme.textPrimary)
             }
-            .padding(.horizontal, 10)
-            .frame(height: 26)
-            .background(BGTheme.surfaceSunken, in: Capsule())
+            .padding(.horizontal, compact ? 8 : 10)
+            .frame(height: compact ? 24 : 26)
+            .background(compact ? BGTheme.surface : BGTheme.surfaceSunken, in: Capsule())
             .overlay(Capsule().strokeBorder(BGTheme.border, lineWidth: 1))
         }
         .buttonStyle(.plain)
         .disabled(action == nil || !coreConnected)
-        .help(running ? "点击停止代理" : "点击启动代理")
+        .help(running ? "代理运行中（点击停止）" : "代理已停止（点击启动）")
     }
 }
 

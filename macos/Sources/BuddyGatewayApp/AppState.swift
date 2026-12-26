@@ -6,9 +6,8 @@ enum SidebarItem: String, CaseIterable, Identifiable {
     case workbuddy = "WorkBuddy"
     case codebuddy = "WorkBuddy AI"
     case qwenwork = "QwenWork"
-    case routing = "模型路由"
     case setup = "客户端接入"
-    case logs = "请求日志"
+    case settings = "设置"
 
     var id: String { rawValue }
     var icon: String {
@@ -17,9 +16,8 @@ enum SidebarItem: String, CaseIterable, Identifiable {
         case .workbuddy: return "briefcase.fill"
         case .codebuddy: return "chevron.left.forwardslash.chevron.right"
         case .qwenwork: return "sparkles"
-        case .routing: return "arrow.triangle.branch"
         case .setup: return "slider.horizontal.3"
-        case .logs: return "list.bullet.rectangle"
+        case .settings: return "gearshape"
         }
     }
 }
@@ -110,7 +108,7 @@ final class CoreProcessManager {
         shuttingDown = true
         if let p = process, p.isRunning {
             p.terminate()
-            let deadline = Date().addingTimeInterval(2.0)
+            let deadline = Date().addingTimeInterval(8.0)
             while p.isRunning && Date() < deadline {
                 Thread.sleep(forTimeInterval: 0.05)
             }
@@ -119,31 +117,6 @@ final class CoreProcessManager {
             }
         }
         process = nil
-    }
-}
-
-enum LaunchAtLoginManager {
-    private static var prefURL: URL {
-        URL(fileURLWithPath: AppPaths.dataDir).appendingPathComponent("launch-at-login.json")
-    }
-
-    static var isEnabled: Bool {
-        guard let data = try? Data(contentsOf: prefURL),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return false
-        }
-        return obj["enabled"] as? Bool ?? false
-    }
-
-    static func setEnabled(_ enabled: Bool) {
-        let obj: [String: Any] = [
-            "enabled": enabled,
-            "note": "启动偏好保存在工作目录内；系统级开机自启需用户自行配置，本工具不写 ~/Library/LaunchAgents"
-        ]
-        if let data = try? JSONSerialization.data(withJSONObject: obj, options: .prettyPrinted) {
-            try? FileManager.default.createDirectory(at: prefURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? data.write(to: prefURL, options: .atomic)
-        }
     }
 }
 
@@ -180,14 +153,36 @@ final class AppState: ObservableObject {
     @Published var selectedTab: SidebarItem = .overview
     @Published var status: GatewayStatus?
     @Published var accounts: [AccountInfo] = []
+    @Published var savingSchedule = false
+    @Published var usageRevision = 0
+
+    var usageKey: String {
+        "\(usageRevision)-\(status?.totalRequests ?? -1)-\((status?.uptimeSeconds ?? 0) / 60)-\(coreConnected)"
+    }
+
+    func saveSchedule(_ product: String, _ policy: ChannelSchedule) async {
+        guard !savingSchedule else { return }
+        savingSchedule = true
+        defer { savingSchedule = false }
+        do {
+            let body = try JSONEncoder().encode(policy)
+            let _: ChannelSchedule = try await ipc.request(method: "PUT", path: "/admin/schedules/\(product)", body: body)
+            let key = ResourceKey.status
+            resourceSeq[key, default: 0] &+= 1
+            inFlightTasks.removeValue(forKey: key)?.cancel()
+            await fetchStatus(force: true)
+            flashBanner("已保存\(Self.productLabel(product))调度设置", isError: false)
+        } catch {
+            await refreshAll()
+            flashBanner("调度设置保存失败，请检查账号列表后重试", isError: true)
+        }
+    }
     @Published var channelModels: ChannelModelsResponse?
-    @Published var logs: [LogEntry] = []
     @Published var isProbing: Bool = false
     @Published var probeProgress: String = ""
     @Published var coreConnected: Bool = false
     @Published var bannerMessage: String?
     @Published var isBannerError: Bool = false
-    @Published var launchAtLogin: Bool = LaunchAtLoginManager.isEnabled
 
     // UI & caching state
     @Published var theme: ThemePreference
@@ -202,6 +197,8 @@ final class AppState: ObservableObject {
 
     // OAuth modal state
     @Published var oauthInProgress: Bool = false
+    @Published var addedAccountID: String?
+    private var oauthAttempt = UUID()
     @Published var oauthSessionId: String?
     @Published var oauthAuthURL: String?
     @Published var oauthStatusText: String = ""
@@ -233,13 +230,11 @@ final class AppState: ObservableObject {
         static let status = "status"
         static let accounts = "accounts"
         static let channelModels = "channelModels"
-        static let logs = "logs"
     }
 
     private func freshInterval(for key: String) -> TimeInterval {
         switch key {
         case ResourceKey.status: return 4
-        case ResourceKey.logs: return 3
         case ResourceKey.accounts: return 15
         case ResourceKey.channelModels: return 15
         default: return 10
@@ -310,16 +305,27 @@ final class AppState: ObservableObject {
         if selectedTab != tab {
             selectedTab = tab
         }
-        onTabChanged(tab)
+    }
+
+    private var catalogProduct: String {
+        switch selectedTab {
+        case .workbuddy: return "workbuddy"
+        case .codebuddy: return "codebuddy"
+        case .qwenwork: return "qwenwork"
+        default: return ""
+        }
+    }
+
+    private func invalidate(_ key: String) {
+        resourceSeq[key, default: 0] &+= 1
+        inFlightTasks.removeValue(forKey: key)?.cancel()
+        lastSuccessAt.removeValue(forKey: key)
     }
 
     func onTabChanged(_ tab: SidebarItem) {
+        if tab != .settings { invalidate(ResourceKey.channelModels) }
         Task {
-            if tab == .logs {
-                await fetchLogs(force: true)
-            } else {
-                await revalidateForCurrentTab(force: false)
-            }
+            await revalidateForCurrentTab(force: false)
         }
     }
 
@@ -457,21 +463,11 @@ final class AppState: ObservableObject {
 
     func fetchChannelModels(force: Bool) async {
         await fetchResource(ResourceKey.channelModels, force: force) { seq in
-            if let c: ChannelModelsResponse = try? await self.ipc.request(path: "/admin/models/channels") {
+            if let c: ChannelModelsResponse = try? await self.ipc.request(path: "/admin/models/channels?product=\(self.catalogProduct)") {
                 guard self.resourceSeq[ResourceKey.channelModels] == seq else { return }
                 self.lastSuccessAt[ResourceKey.channelModels] = Date()
                 if self.channelModels != c { self.channelModels = c }
                 self.markDataArrived()
-            }
-        }
-    }
-
-    func fetchLogs(force: Bool) async {
-        await fetchResource(ResourceKey.logs, force: force) { seq in
-            if let l: LogsResponse = try? await self.ipc.request(path: "/admin/logs") {
-                guard self.resourceSeq[ResourceKey.logs] == seq else { return }
-                self.lastSuccessAt[ResourceKey.logs] = Date()
-                if self.logs != l.logs { self.logs = l.logs }
             }
         }
     }
@@ -485,30 +481,27 @@ final class AppState: ObservableObject {
     }
 
     func revalidateForCurrentTab(force: Bool) async {
-        let needLogs = (selectedTab == .logs)
+        if selectedTab == .settings {
+            await fetchStatus(force: force)
+            return
+        }
         let needCatalogHeal = accounts.isEmpty || channelModels == nil
         await withTaskGroup(of: Void.self) { group in
             group.addTask { await self.fetchStatus(force: force) }
             group.addTask { await self.fetchAccounts(force: force || needCatalogHeal) }
             group.addTask { await self.fetchChannelModels(force: force || needCatalogHeal) }
-            if needLogs {
-                group.addTask { await self.fetchLogs(force: force) }
-            }
         }
     }
 
     func refreshAll(manual: Bool = false) async {
-        if manual { isRefreshing = true }
+        for key in [ResourceKey.status, ResourceKey.accounts, ResourceKey.channelModels] { invalidate(key) }
+        if manual { isRefreshing = true; usageRevision &+= 1 }
         defer { if manual { isRefreshing = false } }
 
-        let includeLogs = manual || (selectedTab == .logs)
         await withTaskGroup(of: Void.self) { group in
             group.addTask { await self.fetchStatus(force: true) }
             group.addTask { await self.fetchAccounts(force: true) }
             group.addTask { await self.fetchChannelModels(force: true) }
-            if includeLogs {
-                group.addTask { await self.fetchLogs(force: true) }
-            }
         }
     }
 
@@ -517,36 +510,44 @@ final class AppState: ObservableObject {
     func toggleProxy() async {
         guard let st = status else { return }
         let path = st.running ? "/admin/proxy/stop" : "/admin/proxy/start"
-        let _: SimpleOKResponse? = try? await ipc.request(method: "POST", path: path)
-        await refreshAll()
+        await performChange("切换代理", method: "POST", path: path)
     }
 
-    func startOAuth(product: String, site: String, label: String) async {
-        oauthPollTask?.cancel()
+    func startOAuth(product: String, site: String, label: String, copyOnly: Bool = false) async {
+        guard !oauthInProgress else { return }
+        cancelOAuth()
+        let attempt = oauthAttempt
         oauthInProgress = true
         oauthProduct = product
         oauthSite = site
-        oauthStatusText = "正在向官方请求授权链接..."
-        oauthAuthURL = nil
-        oauthSessionId = nil
-
-        let payload: [String: String] = ["product": product, "site": site, "label": label]
-        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        oauthStatusText = "正在请求授权链接…"
 
         do {
+            let body = try JSONEncoder().encode(["product": product, "site": site, "label": label])
             let resp: OAuthStartResponse = try await ipc.request(method: "POST", path: "/admin/oauth/start", body: body)
+            guard attempt == oauthAttempt else { return }
             guard resp.ok, let sid = resp.sessionId, let urlStr = resp.authUrl, let url = URL(string: urlStr) else {
-                oauthStatusText = "发起登录失败：\(resp.error ?? "未知错误")"
+                oauthStatusText = "发起登录失败，请重试。"
                 oauthInProgress = false
                 return
             }
             oauthSessionId = sid
             oauthAuthURL = urlStr
-            oauthStatusText = "已打开浏览器，请扫码完成授权..."
-            NSWorkspace.shared.open(url)
+            if copyOnly {
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                oauthStatusText = pasteboard.setString(urlStr, forType: .string)
+                    ? "链接已复制。请在浏览器无痕窗口中粘贴，用另一个账号授权。完成前请保留此窗口。"
+                    : "复制失败，请点击下方的「复制登录链接」后在无痕窗口中打开。"
+            } else {
+                oauthStatusText = NSWorkspace.shared.open(url)
+                    ? "请在浏览器完成授权。完成前请保留此窗口。"
+                    : "未能打开浏览器，请复制链接后手动打开。"
+            }
             beginOAuthPolling(sessionId: sid)
         } catch {
-            oauthStatusText = "发起登录失败：\(error.localizedDescription)"
+            guard attempt == oauthAttempt else { return }
+            oauthStatusText = "发起登录失败，请检查网络后重试。"
             oauthInProgress = false
         }
     }
@@ -555,37 +556,71 @@ final class AppState: ObservableObject {
         oauthPollTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard let self = self, !Task.isCancelled else { return }
+                guard let self, !Task.isCancelled, self.oauthSessionId == sessionId else { return }
                 do {
-                    let poll: OAuthPollResponse = try await self.ipc.request(path: "/admin/oauth/poll?sessionId=\(sessionId)")
-                    if poll.status == "success" {
-                        self.oauthStatusText = "登录成功！已同步账号与模型目录"
-                        self.oauthInProgress = false
-                        self.oauthSessionId = nil
-                        self.oauthAuthURL = nil
+                    // The core may spend 15s polling and another 20s loading the catalog.
+                    let poll: OAuthPollResponse = try await self.ipc.request(
+                        path: "/admin/oauth/poll?sessionId=\(sessionId)", timeoutSec: 50)
+                    guard !Task.isCancelled, self.oauthSessionId == sessionId else { return }
+                    if poll.status == "pending" { continue }
+                    self.oauthInProgress = false
+                    self.oauthSessionId = nil
+                    self.oauthAuthURL = nil
+                    guard poll.status == "success", let account = poll.account else {
+                        self.oauthStatusText = poll.status == "expired" ? "授权已过期，请重新登录。" : "未能确认登录结果，请重试。"
                         await self.refreshAll()
-                        self.flashBanner("账号登录成功并已加载模型目录", isError: false)
                         return
-                    } else if poll.status == "expired" || poll.status == "error" {
-                        self.oauthStatusText = poll.message ?? "授权已过期，请重试"
-                        self.oauthInProgress = false
-                        return
-                    } else {
-                        self.oauthStatusText = "等待浏览器完成扫码登录..."
                     }
+
+                    // A list request started before login may still be returning.
+                    // Invalidate it before publishing the account saved by the core.
+                    let key = ResourceKey.accounts
+                    self.resourceSeq[key, default: 0] &+= 1
+                    self.inFlightTasks.removeValue(forKey: key)?.cancel()
+                    let index = self.accounts.firstIndex { $0.id == account.id }
+                    let created = poll.created ?? (index == nil)
+                    if let index {
+                        self.accounts[index] = account
+                    } else {
+                        self.accounts.append(account)
+                    }
+                    let name = account.email ?? account.label
+                    if created {
+                        self.addedAccountID = account.id
+                        self.flashBanner("已添加账号「\(name)」", isError: false)
+                    } else {
+                        self.oauthStatusText = "已更新已有账号「\(name)」的登录状态，未新增账号。请用下方「复制新登录链接」在无痕窗口登录其他账号。"
+                    }
+                    await self.refreshAll()
+                    return
                 } catch {
-                    self.oauthStatusText = "轮询中... (\(error.localizedDescription))"
+                    guard !Task.isCancelled, self.oauthSessionId == sessionId else { return }
+                    let failedResponse: Bool
+                    switch error {
+                    case is DecodingError, SocketError.httpError: failedResponse = true
+                    default: failedResponse = false
+                    }
+                    if failedResponse {
+                        self.cancelOAuth()
+                        self.oauthStatusText = "无法确认账号是否已保存，请检查账号列表后重试。"
+                        await self.refreshAll()
+                        return
+                    }
+                    self.oauthStatusText = "与本地内核连接中断，正在重试…"
                 }
             }
         }
     }
 
     func cancelOAuth() {
+        oauthAttempt = UUID()
         oauthPollTask?.cancel()
+        oauthPollTask = nil
         oauthInProgress = false
         oauthSessionId = nil
         oauthAuthURL = nil
         oauthStatusText = ""
+        addedAccountID = nil
     }
 
     func syncAccount(_ id: String) async {
@@ -600,17 +635,30 @@ final class AppState: ObservableObject {
         }
     }
 
+    @discardableResult
+    private func performChange(_ label: String, method: String, path: String, body: Data? = nil, success: String? = nil) async -> Bool {
+        do {
+            let result: SimpleOKResponse = try await ipc.request(method: method, path: path, body: body)
+            guard result.ok == true else { throw SocketError.httpError(400, result.error ?? "内核未确认操作") }
+            await refreshAll()
+            if let success { flashBanner(success, isError: false) }
+            return true
+        } catch {
+            await refreshAll()
+            flashBanner("\(label)失败，\(error.localizedDescription)", isError: true)
+            return false
+        }
+    }
+
     func toggleAccount(_ id: String, enabled: Bool) async {
         let body = try? JSONSerialization.data(withJSONObject: ["enabled": enabled])
-        let _: SimpleOKResponse? = try? await ipc.request(method: "POST", path: "/admin/accounts/\(id)/toggle", body: body)
-        await refreshAll()
+        await performChange("切换账号状态", method: "POST", path: "/admin/accounts/\(id)/toggle", body: body)
     }
 
     func deleteAccount(_ id: String) async {
-        let _: SimpleOKResponse? = try? await ipc.request(method: "DELETE", path: "/admin/accounts/\(id)")
-        pruneTestResults(accountId: id)
-        await refreshAll()
-        flashBanner("已移除账号", isError: false)
+        if await performChange("移除账号", method: "DELETE", path: "/admin/accounts/\(id)", success: "已移除账号") {
+            pruneTestResults(accountId: id)
+        }
     }
 
     private func recordTestResult(_ key: String, _ res: AccountTestResponse) {
@@ -650,34 +698,58 @@ final class AppState: ObservableObject {
         }
     }
 
-    func probeChannel(_ product: String, onlyModel: String? = nil) async {
+    private var probeID = ""
+    @Published var progress: ProbeProgress?
+    @Published var stopping = false
+
+    func probeChannel(_ product: String, full: Bool, expected: Int) async {
+        guard !isProbing, expected > 0 else { return }
         isProbing = true
-        probeProgress = onlyModel == nil ? "正在探测 \(Self.productLabel(product)) 全部候选模型..." : "正在探测 \(onlyModel ?? "")..."
+        probeID = UUID().uuidString
+        let id = probeID
+        probeProgress = Self.productLabel(product) + (full ? " · 完整探测" : " · 快速探测")
+        let poll = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self, !Task.isCancelled, self.probeID == id else { break }
+                if let p: ProbeProgress = try? await self.ipc.request(path: "/admin/models/probe?id=\(id)", timeoutSec: 3),
+                   p.Total > 0, self.probeID == id { self.progress = p }
+            }
+        }
         defer {
+            poll.cancel()
+            probeID = ""
+            progress = nil
             isProbing = false
+            stopping = false
             probeProgress = ""
         }
-        var dict: [String: Any] = ["product": product]
-        if let m = onlyModel { dict["model"] = m }
-        let body = try? JSONSerialization.data(withJSONObject: dict)
         do {
-            let res: ProbeResponse = try await ipc.request(method: "POST", path: "/admin/models/probe", body: body, timeoutSec: 600)
-            if !res.ok {
-                flashBanner(res.error ?? "探测失败", isError: true)
-            } else {
-                let okN = res.outcomes?.filter { $0.status == "ok" }.count ?? 0
-                flashBanner("探测完成：\(okN) 个可用 / 共 \(res.outcomes?.count ?? 0) 个", isError: false)
-            }
-            await refreshAll()
+            let body = try JSONSerialization.data(withJSONObject: ["product": product, "full": full, "id": id, "expected": expected])
+            let res: ProbeResponse = try await ipc.request(method: "POST", path: "/admin/models/probe", body: body, timeoutSec: 1810)
+            guard res.ok, let p = res.progress else { throw SocketError.invalidHTTPResponse }
+            let title = res.stopped == true ? "已停止探测" : "探测完成"
+            flashBanner("\(title) · 可用 \(p.Success) / 已完成 \(p.Done) · 发送 \(p.Attempts) 次", isError: false)
         } catch {
-            flashBanner("探测失败：\(error.localizedDescription)", isError: true)
+            flashBanner("探测失败，\(error.localizedDescription)", isError: true)
+        }
+        await refreshAll()
+    }
+
+    func stopProbe() async {
+        guard isProbing, !stopping else { return }
+        stopping = true
+        do {
+            let _: ProbeProgress = try await ipc.request(method: "POST", path: "/admin/models/probe/stop?id=\(probeID)")
+        } catch {
+            stopping = false
+            flashBanner("停止请求失败，请重试", isError: true)
         }
     }
 
-    func clearProbeResults() async {
-        let _: SimpleOKResponse? = try? await ipc.request(method: "DELETE", path: "/admin/models/probe")
-        await refreshAll()
-        flashBanner("已清除探测结果", isError: false)
+    func clearProbeResults(product: String) async {
+        await performChange("清除探测", method: "DELETE", path: "/admin/models/probe?product=\(product)",
+                            success: "已清除 \(Self.productLabel(product)) 探测结果")
     }
 
     func updateConfig(port: Int? = nil, desensitize: Bool? = nil, requireApiKey: Bool? = nil,
@@ -691,23 +763,7 @@ final class AppState: ObservableObject {
         if rotateWorkBuddyAIKey { dict["rotateWorkBuddyAiKey"] = true }
         if rotateQwenworkKey { dict["rotateQwenworkKey"] = true }
         guard let body = try? JSONSerialization.data(withJSONObject: dict) else { return }
-        do {
-            let _: SimpleOKResponse = try await ipc.request(method: "PUT", path: "/admin/config", body: body)
-            await refreshAll()
-            flashBanner("配置已保存", isError: false)
-        } catch {
-            flashBanner("保存失败：\(error.localizedDescription)", isError: true)
-        }
-    }
-
-    func clearLogs() async {
-        let _: SimpleOKResponse? = try? await ipc.request(method: "DELETE", path: "/admin/logs")
-        await fetchLogs(force: true)
-    }
-
-    func setLaunchAtLogin(_ enabled: Bool) {
-        LaunchAtLoginManager.setEnabled(enabled)
-        launchAtLogin = LaunchAtLoginManager.isEnabled
+        await performChange("配置保存", method: "PUT", path: "/admin/config", body: body, success: "配置已保存")
     }
 
     func flashBanner(_ msg: String, isError: Bool) {

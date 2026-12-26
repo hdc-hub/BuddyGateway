@@ -150,11 +150,12 @@ type ToolCall struct {
 }
 
 type Usage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
-	CachedTokens     int `json:"cached_tokens,omitempty"`
-	ReasoningTokens  int `json:"reasoning_tokens,omitempty"`
+	Reported         bool `json:"-"`
+	PromptTokens     int  `json:"prompt_tokens"`
+	CompletionTokens int  `json:"completion_tokens"`
+	TotalTokens      int  `json:"total_tokens"`
+	CachedTokens     int  `json:"cached_tokens,omitempty"`
+	ReasoningTokens  int  `json:"reasoning_tokens,omitempty"`
 }
 
 type StreamEvent struct {
@@ -379,7 +380,7 @@ func readChatSSE(r io.Reader, model string, started time.Time, onEvent func(Stre
 
 		if uMap, ok := chunk["usage"].(map[string]any); ok {
 			u := parseUsage(uMap)
-			if u.PromptTokens > 0 || u.CompletionTokens > 0 || u.TotalTokens > 0 {
+			if (u.Reported && !res.Usage.Reported) || u.PromptTokens > 0 || u.CompletionTokens > 0 || u.TotalTokens > 0 {
 				res.Usage = u
 				if onEvent != nil {
 					onEvent(StreamEvent{Type: "usage", Usage: &u})
@@ -712,7 +713,11 @@ func applyReasoning(body map[string]any, effort string, reasoning map[string]any
 }
 
 func parseUsage(m map[string]any) Usage {
-	u := Usage{
+	_, hasPrompt := m["prompt_tokens"]
+	_, hasInput := m["input_tokens"]
+	_, hasCompletion := m["completion_tokens"]
+	_, hasOutput := m["output_tokens"]
+	u := Usage{Reported: hasPrompt || hasInput || hasCompletion || hasOutput,
 		PromptTokens:     int(asFloat(m["prompt_tokens"])),
 		CompletionTokens: int(asFloat(m["completion_tokens"])),
 		TotalTokens:      int(asFloat(m["total_tokens"])),

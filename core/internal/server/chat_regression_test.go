@@ -198,3 +198,28 @@ func TestInterleavedToolEvents(t *testing.T) {
 		}
 	}
 }
+
+func TestFailedSecondSearchRoundPreservesUsage(t *testing.T) {
+	var rounds, queries atomic.Int32
+	p, _, _, cleanup := setupTestGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/agenttool/v1/search" {
+			queries.Add(1)
+			io.WriteString(w, `{"code":0,"results":[]}`)
+			return
+		}
+		if rounds.Add(1) == 1 {
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"internal","function":{"name":"__buddy_web_search__","arguments":"{\"query\":\"hello\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3}}`)
+		} else {
+			w.WriteHeader(502)
+			return
+		}
+		io.WriteString(w, end)
+	})
+	defer cleanup()
+	w := httptest.NewRecorder()
+	p.BuildHandler().ServeHTTP(w, requestFor("chat/completions", searchBody))
+	entries := p.Logs.Snapshot()
+	if len(entries) != 1 || entries[0].PromptTokens != 3 || entries[0].Status != 502 {
+		t.Fatal(entries)
+	}
+}

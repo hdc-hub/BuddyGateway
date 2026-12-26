@@ -38,13 +38,24 @@ const probeTTL = 24 * time.Hour
 // Use the same eligibility rules for listing and routing. Temporary failures
 // rank below unknown accounts, and a healthy account wins regardless of order.
 func availability(a config.Account, m config.ModelInfo, st config.ModelStatus, now int64) (string, string) {
+	if !a.Enabled {
+		return "unavailable", "已停用"
+	}
+	if a.NeedsLogin() {
+		return "unavailable", "需重新登录"
+	}
+	if a.CooldownUntil > now || a.ModelCooldowns[m.ID] > now {
+		return "unavailable", "冷却中"
+	}
 	if strings.TrimSpace(a.BearerToken) == "" {
 		return "unavailable", "未登录"
 	}
 	free := m.Free || (m.CreditMultiplier != nil && *m.CreditMultiplier == 0)
-	credits := a.Credits
-	if !free && !credits.Unlimited && credits.Remaining != nil && *credits.Remaining <= 0 && credits.LastError == "" {
+	if !free && a.Exhausted() {
 		return "unavailable", "额度不足"
+	}
+	if st.Reason == "quota" && (free || a.Credits.UpdatedAt > st.CheckedAt && a.Credits.Remaining != nil && *a.Credits.Remaining > 0) {
+		return "unprobed", "额度已更新"
 	}
 	if st.CheckedAt > 0 && now-st.CheckedAt < probeTTL.Milliseconds() {
 		return probeDisplay(st)
@@ -100,7 +111,9 @@ func (r *Router) ChannelCounts() map[string]*ChannelCounts {
 			}
 			category := excluded
 			if IsMediaModel(m) {
-				category = media
+				if status, _ := availability(acc, m, config.ModelStatus{}, now); status != "unavailable" {
+					category = media
+				}
 			} else if !IsExcludedForProduct(acc.Product, m) {
 				status, _ := availability(acc, m, statuses[acc.ID][m.ID], now)
 				if status != "unavailable" {
@@ -166,7 +179,7 @@ func buildChannel(product string, accounts []config.Account, statuses map[string
 		view := best[id]
 		view.AlsoOnOther = other[id]
 		switch {
-		case IsMediaModel(view.ModelInfo):
+		case IsMediaModel(view.ModelInfo) && view.Status != "unavailable":
 			out.Media = append(out.Media, view)
 		case IsExcludedForProduct(product, view.ModelInfo):
 			out.StaticExcluded++
@@ -198,4 +211,17 @@ func probeDisplay(st config.ModelStatus) (string, string) {
 	default:
 		return "unavailable", "不可用"
 	}
+}
+
+// Return a separate catalog for each card only while its channel is visible.
+func (r *Router) AccountCatalogs(product string) map[string]config.ChannelModels {
+	out := map[string]config.ChannelModels{}
+	statuses := r.Store.ModelStatuses()
+	now := time.Now().UnixMilli()
+	for _, a := range r.Store.Accounts() {
+		if a.Product == product {
+			out[a.ID] = buildChannel(product, []config.Account{a}, statuses, now)
+		}
+	}
+	return out
 }

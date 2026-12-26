@@ -17,6 +17,7 @@ import (
 
 // LogEntry records one handled API request in the in-memory ring buffer.
 type LogEntry struct {
+	UsageKnown   bool   `json:"usageKnown"`
 	ID           string `json:"id"`
 	Timestamp    int64  `json:"timestamp"`
 	Protocol     string `json:"protocol"` // "openai-chat" | "openai-responses" | "anthropic" | "images" | "search" | "webfetch"
@@ -32,6 +33,7 @@ type LogEntry struct {
 	LatencyMs    int64  `json:"latencyMs"`
 	PromptTokens int    `json:"promptTokens,omitempty"`
 	OutputTokens int    `json:"outputTokens,omitempty"`
+	CachedTokens int    `json:"cachedTokens,omitempty"`
 	Error        string `json:"error,omitempty"`
 }
 
@@ -134,14 +136,21 @@ func (h *Handler) ExecuteChatWithSearch(ctx context.Context, req *upstream.ChatR
 		}
 		res, err := h.callWithCooldown(ctx, &curReq, round == 0, forward)
 		req.Account = curReq.Account
-		if err != nil {
-			return res, err
-		}
+		usage.Reported = usage.Reported || res.Usage.Reported
 		usage.PromptTokens += res.Usage.PromptTokens
 		usage.CompletionTokens += res.Usage.CompletionTokens
 		usage.TotalTokens += res.Usage.TotalTokens
 		usage.ReasoningTokens += res.Usage.ReasoningTokens
 		usage.CachedTokens += res.Usage.CachedTokens
+		res.Usage = usage
+		if err != nil || round == maxSearchRounds {
+			if !first.IsZero() {
+				res.FirstTokenMs = first.Sub(started).Milliseconds()
+			}
+			if err != nil {
+				return res, err
+			}
+		}
 		text.WriteString(res.Content)
 		thinking.WriteString(res.Reasoning)
 		var searchCalls, external []upstream.ToolCall
@@ -240,6 +249,9 @@ func (h *Handler) callWithCooldown(ctx context.Context, req *upstream.ChatReques
 		}
 		limited := ue.Status == http.StatusTooManyRequests || ue.Code == 6004
 		exhausted := ue.Status == http.StatusPaymentRequired || ue.Code == 14018
+		if exhausted {
+			h.Router.AdvanceQuota(req.Account)
+		}
 		if limited || exhausted {
 			h.Router.MarkCooldown(req.Account.ID, req.Model, 2*time.Minute)
 		}

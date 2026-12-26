@@ -1,6 +1,7 @@
 import Foundation
 
 struct GatewayConfig: Codable, Equatable {
+    var schedules: [String: ChannelSchedule]?
     var host: String
     var port: Int
     var workbuddyApiKey: String
@@ -14,6 +15,7 @@ struct GatewayConfig: Codable, Equatable {
 }
 
 struct GatewayStatus: Codable, Equatable {
+    var usageWarning: String?
     var running: Bool
     var address: String
     var lastError: String?
@@ -35,10 +37,10 @@ struct GatewayStatus: Codable, Equatable {
     var workbuddyExcluded: Int?
     var codebuddyExcluded: Int?
     var qwenworkExcluded: Int?
-    var mergedModels: Int
     var config: GatewayConfig
 
     static func == (lhs: GatewayStatus, rhs: GatewayStatus) -> Bool {
+        lhs.usageWarning == rhs.usageWarning &&
         lhs.running == rhs.running &&
         lhs.address == rhs.address &&
         lhs.lastError == rhs.lastError &&
@@ -60,7 +62,6 @@ struct GatewayStatus: Codable, Equatable {
         lhs.workbuddyExcluded == rhs.workbuddyExcluded &&
         lhs.codebuddyExcluded == rhs.codebuddyExcluded &&
         lhs.qwenworkExcluded == rhs.qwenworkExcluded &&
-        lhs.mergedModels == rhs.mergedModels &&
         lhs.config == rhs.config
     }
 
@@ -167,6 +168,9 @@ struct ChannelModelsResponse: Codable, Equatable {
     var workbuddy: ChannelModels
     var workbuddyAi: ChannelModels
     var qwenwork: ChannelModels
+    var byAccount: [String: ChannelModels]?
+    var quickCount: Int?
+    var fullCount: Int?
     var probeStatuses: [String: [String: ModelStatus]]?
 }
 
@@ -185,7 +189,14 @@ struct ProbeOutcome: Codable {
     var latencyMs: Int64
 }
 
+struct ProbeProgress: Codable {
+    let Total, Done, Success, Attempts: Int
+    let Model: String
+}
+
 struct ProbeResponse: Codable {
+    var stopped: Bool?
+    var progress: ProbeProgress?
     var ok: Bool
     var outcomes: [ProbeOutcome]?
     var group: ChannelModels?
@@ -266,7 +277,7 @@ struct AccountInfo: Codable, Identifiable, Equatable {
 
     var isExhausted: Bool {
         guard let rem = credits.remaining else { return false }
-        return rem <= 0 && credits.unlimited != true
+        return rem <= 0 && credits.unlimited != true && (credits.lastError ?? "").isEmpty
     }
 
     var tokenExpiringSoon: Bool {
@@ -307,6 +318,7 @@ struct OAuthStartResponse: Codable {
 }
 
 struct OAuthPollResponse: Codable {
+    var created: Bool?
     var status: String
     var message: String?
     var account: AccountInfo?
@@ -318,34 +330,6 @@ struct AccountTestResponse: Codable, Equatable {
     var firstTokenMs: Int64?
     var reply: String?
     var error: String?
-}
-
-struct LogEntry: Codable, Identifiable, Equatable {
-    var id: String
-    var timestamp: Int64
-    var protocolName: String
-    var method: String
-    var path: String
-    var model: String
-    var product: String?
-    var accountLabel: String?
-    var accountId: String?
-    var status: Int
-    var stream: Bool
-    var firstTokenMs: Int64?
-    var latencyMs: Int64
-    var promptTokens: Int?
-    var outputTokens: Int?
-    var error: String?
-
-    enum CodingKeys: String, CodingKey {
-        case id, timestamp, method, path, model, product, accountLabel, accountId, status, stream, firstTokenMs, latencyMs, promptTokens, outputTokens, error
-        case protocolName = "protocol"
-    }
-}
-
-struct LogsResponse: Codable {
-    var logs: [LogEntry]
 }
 
 struct SimpleOKResponse: Codable {

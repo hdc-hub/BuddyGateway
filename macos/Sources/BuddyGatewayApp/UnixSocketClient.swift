@@ -137,7 +137,11 @@ final class UnixSocketClient: @unchecked Sendable {
 
         if statusCode >= 400 {
             let msg = String(data: decodedBody, encoding: .utf8) ?? "request failed"
-            throw SocketError.httpError(statusCode, msg)
+            let detail = (try? JSONDecoder().decode(SimpleOKResponse.self, from: decodedBody))?.error ?? msg
+            if detail.contains("address already in use") {
+                throw SocketError.httpError(statusCode, "端口已被占用，原配置保留")
+            }
+            throw SocketError.httpError(statusCode, detail.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         return decodedBody
     }

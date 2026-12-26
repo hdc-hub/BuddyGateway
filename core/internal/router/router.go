@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -155,6 +157,9 @@ func (r *Router) SyncAccount(ctx context.Context, accountID string, force bool) 
 	})
 	if err != nil {
 		return acc, err
+	}
+	if updated.Exhausted() {
+		r.AdvanceQuota(updated)
 	}
 	return updated, nil
 }
@@ -333,40 +338,37 @@ func (r *Router) selectEligible(ctx context.Context, product, cleanModel string,
 	now := time.Now().UnixMilli()
 	var pool []config.Account
 	active, known := false, false
-	best := -1
-	for _, a := range r.Store.Accounts() {
+	accounts := r.Store.Accounts()
+	policy := r.Store.Schedule(product)
+	if policy.Mode == config.Sequential {
+		for _, a := range accounts {
+			if a.ID == policy.Current && a.Exhausted() {
+				r.AdvanceQuota(a)
+				policy = r.Store.Schedule(product)
+				break
+			}
+		}
+	}
+	for _, a := range accounts {
 		if !a.Enabled || a.Product != product || a.ID == skipID || strings.TrimSpace(a.BearerToken) == "" {
 			continue
 		}
 		active = true
-		rank := 0
+
 		if cleanModel != "" {
 			m, ok := findAccountModel(a, cleanModel)
 			if !ok || IsExcludedForProduct(product, m) || (IsMediaModel(m) && !allowMedia) {
 				continue
 			}
 			known = true
-			if a.ModelCooldowns[cleanModel] > now || a.ModelCooldowns[m.ID] > now {
+			status, _ := availability(a, m, r.Store.ModelStatusFor(a.ID, m.ID), now)
+			if status == "unavailable" || a.ModelCooldowns[cleanModel] > now {
 				continue
 			}
-			if !IsMediaModel(m) {
-				status, _ := availability(a, m, r.Store.ModelStatusFor(a.ID, m.ID), now)
-				if status == "unavailable" {
-					continue
-				}
-				rank = statusRank(status)
-			}
-		}
-		if a.CooldownUntil > now {
+		} else if a.Exhausted() || !a.ReadyForDispatch(now) {
 			continue
 		}
-		if rank > best {
-			pool = pool[:0]
-			best = rank
-		}
-		if rank == best {
-			pool = append(pool, a)
-		}
+		pool = append(pool, a)
 	}
 	if len(pool) == 0 {
 		if active && cleanModel != "" && !known {
@@ -380,9 +382,36 @@ func (r *Router) selectEligible(ctx context.Context, product, cleanModel string,
 	if skipID != "" {
 		key = "alternate:" + key
 	}
-	chosen := r.pickRR(key, pool)
+	// A manual preference survives drag ordering. Sequential mode starts at
+	// the saved cursor and wraps around only when necessary.
+	priority := func(id string) int {
+		pos := slices.Index(policy.Order, id)
+		if pos < 0 {
+			return len(policy.Order)
+		}
+		switch policy.Mode {
+		case config.Sequential:
+			return (pos + len(policy.Order) - slices.Index(policy.Order, policy.Current)) % len(policy.Order)
+		case config.Manual:
+			if id == policy.Primary {
+				return -1
+			}
+		}
+		return pos
+	}
+	sort.SliceStable(pool, func(i, j int) bool { return priority(pool[i].ID) < priority(pool[j].ID) })
+	chosen := pool[0]
+	if policy.Mode == config.Balanced {
+		chosen = r.pickRR(key, pool)
+	}
 	chosen = r.ensureFreshToken(ctx, chosen)
 	return RouteSelection{Account: chosen, UpstreamModel: cleanModel, Product: product}, nil
+}
+
+func (r *Router) AdvanceQuota(a config.Account) {
+	if err := r.Store.Advance(a.Product, a.ID); err != nil {
+		log.Printf("save scheduling cursor: %v", err)
+	}
 }
 
 // DefaultEffort returns the model's catalog-declared default reasoning effort
@@ -433,6 +462,9 @@ func (r *Router) SelectForAccount(ctx context.Context, accountID string) (config
 	acc, ok := r.Store.GetAccount(accountID)
 	if !ok {
 		return config.Account{}, fmt.Errorf("account not found: %s", accountID)
+	}
+	if !acc.Enabled {
+		return config.Account{}, fmt.Errorf("账号已停用")
 	}
 	return r.ensureFreshToken(ctx, acc), nil
 }

@@ -93,6 +93,7 @@ func (h *Handler) HandleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 			recordLog(h.Logs, LogEntry{
 				Protocol: "openai-responses", Method: r.Method, Path: r.URL.Path,
 				Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
+				FirstTokenMs: res.FirstTokenMs, PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens, CachedTokens: res.Usage.CachedTokens, UsageKnown: res.Usage.Reported,
 				Status: st, Stream: false, LatencyMs: time.Since(started).Milliseconds(), Error: err.Error(),
 			})
 			writeOpenAIError(w, st, "upstream_error", err.Error())
@@ -104,7 +105,7 @@ func (h *Handler) HandleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 			Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
 			Status: http.StatusOK, Stream: false,
 			FirstTokenMs: res.FirstTokenMs, LatencyMs: time.Since(started).Milliseconds(),
-			PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens,
+			PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens, CachedTokens: res.Usage.CachedTokens, UsageKnown: res.Usage.Reported,
 		})
 		writeJSON(w, http.StatusOK, obj)
 		return
@@ -298,6 +299,7 @@ func (h *Handler) HandleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 		recordLog(h.Logs, LogEntry{
 			Protocol: "openai-responses", Method: r.Method, Path: r.URL.Path,
 			Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
+			FirstTokenMs: res.FirstTokenMs, PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens, CachedTokens: res.Usage.CachedTokens, UsageKnown: res.Usage.Reported,
 			Status: st, Stream: true, LatencyMs: time.Since(started).Milliseconds(), Error: err.Error(),
 		})
 		if !headersSent {
@@ -339,7 +341,7 @@ func (h *Handler) HandleOpenAIResponses(w http.ResponseWriter, r *http.Request) 
 		Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
 		Status: http.StatusOK, Stream: true,
 		FirstTokenMs: res.FirstTokenMs, LatencyMs: time.Since(started).Milliseconds(),
-		PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens,
+		PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens, CachedTokens: res.Usage.CachedTokens, UsageKnown: res.Usage.Reported,
 	})
 }
 
