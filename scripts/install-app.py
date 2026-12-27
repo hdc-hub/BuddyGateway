@@ -58,6 +58,35 @@ def read_info(app: Path) -> dict:
         fail(f"无法读取 Info.plist：{app} ({exc})")
 
 
+# Extended attributes injected by macOS/desktop sync services after a bundle is
+# copied. They are metadata, not signed content: strict codesign reports
+# "resource fork, Finder information, or similar detritus not allowed". We
+# strip only these system keys before the signature check; arbitrary user
+# xattrs (for example quarantine) are never touched.
+SYSTEM_DETRITUS_XATTRS = ("com.apple.FinderInfo", "com.apple.fileprovider.fpfs#P", "com.apple.macl")
+
+
+def strip_system_detritus(app: Path) -> list[str]:
+    """Remove known system-injected xattrs inside app; never follow symlinks."""
+    removed: list[str] = []
+    app = Path(os.path.abspath(app))
+    if not app.is_dir():
+        return removed
+    targets = [app]
+    for base, dirs, files in os.walk(app):
+        for name in dirs + files:
+            targets.append(Path(base) / name)
+    for target in targets:
+        for attr in SYSTEM_DETRITUS_XATTRS:
+            try:
+                if hasattr(os, "listxattr") and attr in os.listxattr(target, follow_symlinks=False):
+                    os.removexattr(target, attr, follow_symlinks=False)
+                    removed.append(f"{target}:{attr}")
+            except OSError:
+                pass
+    return removed
+
+
 def verify(app: Path, *, strict: bool = False, check_arch: bool = True) -> dict:
     app = norm(app)
     if not app.is_dir() or not app.name.endswith(".app"):
@@ -69,13 +98,25 @@ def verify(app: Path, *, strict: bool = False, check_arch: bool = True) -> dict:
     core = app / "Contents" / "Resources" / "buddy-core"
     if not os.access(exe, os.X_OK) or not os.access(core, os.X_OK):
         fail(f"应用包缺少可执行文件：{app}")
+    strip_system_detritus(app)
     cmd = ["codesign", "--verify", "--deep", "--verbose=2"]
     if strict:
         cmd.append("--strict")
     cmd.append(app)
     res = sp.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
-        fail(f"签名校验失败：{app}\n{res.stderr.strip()}")
+        text = (res.stderr or res.stdout).strip()
+        if "resource fork, Finder information, or similar detritus not allowed" in text:
+            # A desktop sync service re-attached FinderInfo between stripping and
+            # verification. Retry once after stripping again; if it still fails,
+            # report clearly instead of weakening the check.
+            strip_system_detritus(app)
+            res = sp.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                fail("签名校验失败：系统同步服务反复写入 FinderInfo 元数据，未能完成严格校验：\n" + (res.stderr or res.stdout).strip()
+                     + "\n请暂时暂停该目录的文件同步后重试；签名内容未被改动。")
+        else:
+            fail(f"签名校验失败：{app}\n{text}")
     if check_arch:
         for binary in (exe, core):
             out = sp.run(["lipo", "-archs", binary], capture_output=True, text=True)
