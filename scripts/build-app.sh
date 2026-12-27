@@ -121,12 +121,16 @@ for RES in AppIcon.icns MenuBarNormal.png MenuBarNormal@2x.png MenuBarError.png 
 done
 chmod +x "${TMP_APP}/Contents/MacOS/${APP_NAME}" "${TMP_APP}/Contents/Resources/buddy-core"
 
-# Track exact build inputs. `git status --porcelain` covers untracked tests too.
+# Track exact build inputs using Git's view of the source tree (tracked files +
+# untracked files that are not ignored). Ignored caches such as __pycache__,
+# .DS_Store and build artifacts never alter the fingerprint, so a clean checkout
+# and a working tree with local caches produce the same value.
 REV="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo local)"
-if [[ "$REV" != local && -n "$(git -C "$ROOT" --no-optional-locks status --porcelain)" ]]; then
-  REV="$REV+dirty"
+if [[ "$REV" != local ]] && [[ -n "$(git -C "$ROOT" --no-optional-locks status --porcelain)" ]]; then
+  REV="${REV}+dirty"
 fi
-DIGEST="$(cd "$ROOT" && find VERSION core macos/Sources macos/Resources macos/Package.swift scripts -type f ! -name '.DS_Store' -print | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$f"; done | shasum -a 256 | cut -c1-10)"
+DIGEST="$(python3 "$ROOT/scripts/lib/fingerprint.py" --fingerprint)"
+if [[ -z "$DIGEST" ]]; then echo "ERROR: 无法计算源码指纹" >&2; exit 1; fi
 BUILD_NUMBER="$(date -u +%Y%m%d%H%M%S)"
 BUILD_TIME="$(date '+%Y-%m-%d %H:%M %Z')"
 # Drop debug symbols so shipped binaries carry no build-time source paths.
@@ -178,14 +182,19 @@ for BIN in "${TMP_APP}/Contents/MacOS/${APP_NAME}" "${TMP_APP}/Contents/Resource
 done
 
 # Write a small build report next to the temp build (outside the app bundle).
-python3 - "$TMP_APP" "$BUILD_DIR/build-report.json" "$VERSION" "$BUILD_NUMBER" "$REV" "$DIGEST" "$BUILD_TIME" <<'PYTHON'
+# `commit` is the raw HEAD hash (or "local"); `dirty` records working-tree state.
+HEADSHA="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo local)"
+DIRTY="false"
+if [[ "$REV" == *"+dirty" || "$HEADSHA" == local ]]; then DIRTY="true"; fi
+python3 - "$TMP_APP" "$BUILD_DIR/build-report.json" "$VERSION" "$BUILD_NUMBER" "$HEADSHA" "$DIRTY" "$DIGEST" "$BUILD_TIME" <<'PYTHON'
 import json, plistlib, sys
 from pathlib import Path
-app, out, version, build, rev, digest, when = sys.argv[1:8]
+app, out, version, build, commit, dirty, digest, when = sys.argv[1:9]
 info = plistlib.loads((Path(app)/"Contents/Info.plist").read_bytes())
 Path(out).write_text(json.dumps({
     "version": info.get("CFBundleShortVersionString"), "build": info.get("CFBundleVersion"),
-    "sourceRevision": info.get("SourceRevision"), "commit": rev, "fingerprint": digest,
+    "sourceRevision": info.get("SourceRevision"), "commit": commit,
+    "dirty": dirty == "true", "fingerprint": digest,
     "buildTime": when, "minimumSystemVersion": info.get("LSMinimumSystemVersion"),
 }, ensure_ascii=False, indent=2) + "\n")
 PYTHON

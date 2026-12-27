@@ -49,14 +49,41 @@ fi
 [[ -n "$APP_SRC" && -d "$APP_SRC" ]] || { echo "ERROR: 找不到已签名 App，请先执行 scripts/build-app.sh --build-only 或传入 --app" >&2; exit 1; }
 APP_SRC="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$APP_SRC")"
 
-# Normalize output dir under home if relative.
-RELEASE_DIR="$(python3 - "$ROOT" "$RELEASE_DIR" <<'PY'
+# Normalize output dir and reject any overlap with source, build cache,
+# formal run directory/data directory or an App bundle. All comparisons use
+# real paths (symlinks resolved) and path-component boundaries.
+RELEASE_DIR="$(python3 - "$ROOT" "$RELEASE_DIR" "$BUILD_DIR" "$APP_SRC" "${BUDDY_APP_OUT:-}" "${BUDDY_GATEWAY_DATA_DIR:-}" <<'PY'
 import os, sys
 from pathlib import Path
-root = Path(sys.argv[1]).resolve()
-out = Path(sys.argv[2]).expanduser().resolve()
-if out == root or root in out.parents:
-    sys.exit("ERROR: 发布目录必须位于源码树之外")
+
+def norm(p: str) -> Path:
+    return Path(os.path.realpath(os.path.expanduser(p)))
+
+def inside(child: Path, parent: Path) -> bool:
+    return child == parent or parent in child.parents
+
+root, out, build, app = (norm(x) for x in sys.argv[1:5])
+# Data locations that must never contain release artifacts:
+# explicit env, the sibling BuddyGatewayData of the app, and the standard dir.
+sibling_data = app.parent / "BuddyGatewayData"
+standard_data = Path.home() / "Library" / "Application Support" / "BuddyGateway"
+protected_dirs = [sibling_data, standard_data]
+for x in sys.argv[5:7]:
+    if x.strip():
+        protected_dirs.append(norm(x))
+if inside(out, root) or inside(root, out):
+    sys.exit("ERROR: 发布目录必须与源码树完全分离")
+if inside(out, build) or inside(build, out):
+    sys.exit("ERROR: 发布目录与编译缓存目录不能重叠")
+if inside(out, app) or inside(app, out):
+    sys.exit("ERROR: 发布目录不能是 App 包本身、位于 App 包内部或包含 App 包")
+if out.name.endswith(".app") or ".app" in out.parts:
+    sys.exit("ERROR: 发布目录不能是 App 包")
+for extra in protected_dirs:
+    if inside(out, extra) or inside(extra, out):
+        sys.exit(f"ERROR: 发布目录不能与运行数据目录重叠：{extra}")
+if out.exists() and not out.is_dir():
+    sys.exit(f"ERROR: 发布目录路径不是目录：{out}")
 print(out)
 PY
 )"
@@ -66,22 +93,28 @@ echo "版本     : $VERSION"
 echo "输入 App : $APP_SRC"
 echo "发布目录 : $RELEASE_DIR"
 
-# Verify the input pipeline: signed, arm64, expected version.
-python3 - "$APP_SRC" "$VERSION" <<'PY'
-import plistlib, subprocess as sp, sys
+# Verify the input pipeline: signed, arm64, expected version. Uses the
+# metadata-aware strict check of install-app.py so desktop-sync FinderInfo on the
+# formal directory is not mistaken for signature tampering.
+python3 - "$APP_SRC" "$VERSION" "$ROOT" <<'PY'
+import importlib.util, plistlib, sys
 from pathlib import Path
-app, version = Path(sys.argv[1]), sys.argv[2]
+app, version, root = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+spec = importlib.util.spec_from_file_location("buddy_installer", root / "scripts" / "install-app.py")
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
 info = plistlib.loads((app/"Contents/Info.plist").read_bytes())
 if info.get("CFBundleShortVersionString") != version:
     sys.exit(f"ERROR: App 版本 {info.get('CFBundleShortVersionString')} 与 VERSION {version} 不一致")
 if info.get("CFBundleIdentifier") != "com.hdc.buddygateway":
     sys.exit("ERROR: App Bundle ID 不匹配")
-r = sp.run(["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)], capture_output=True, text=True)
-if r.returncode != 0:
-    sys.exit(f"ERROR: 输入 App 签名校验失败：\n{r.stderr}")
+sig = mod.signature_check(app)
+if not sig["ok"]:
+    sys.exit(f"ERROR: 输入 App 签名校验失败：\n{sig['detail']}")
 for key in ("CFBundleVersion", "SourceRevision", "BuildTime"):
     if not info.get(key):
         sys.exit(f"ERROR: Info.plist 缺少 {key}")
+if sig.get("metadata_detritus"):
+    print("提示：输入 App 位于同步目录，严格校验使用了去 FinderInfo 元数据的副本（签名内容通过）")
 print(f"输入 App : v{info['CFBundleShortVersionString']} build {info['CFBundleVersion']} （{info['SourceRevision']}）")
 PY
 

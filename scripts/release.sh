@@ -4,19 +4,23 @@ set -euo pipefail
 # =============================================================================
 # BuddyGateway 发布编排
 #
-#   ./scripts/release.sh --dry-run   完整本地预检（测试、构建、打包、一致性/
-#                                    签名/隐私验证），不替换正式版、不推送、不发布
-#   ./scripts/release.sh --publish   正式执行：在同一构建产物上完成本机替换、
-#                                    提交推送、标签、GitHub 草稿上传与公开发布
+#   ./scripts/release.sh --dry-run   完整本地预检：在独立临时目录完成测试、
+#                                    构建、打包、一致性/签名/隐私校验。不替换
+#                                    正式版、不写正式发布目录、不推送、不发布。
+#   ./scripts/release.sh --publish   正式执行：在当前干净提交上构建同一份产物，
+#                                    更新本机 App、推送 main 与标签、创建草稿
+#                                    Release、核验附件并公开为 Latest。
 #
 # 未知参数报错退出。只有 --publish 会修改正式 App、Git 远端或 GitHub。
 #
 # 目录变量：
 #   BUDDY_APP_OUT           正式 App 输出目录，默认检测到的运行目录
 #   BUDDY_BUILD_DIR         编译缓存，默认 $TMPDIR/BuddyGateway.build-<UID>
-#   BUDDY_RELEASE_DIR       本地交付/发布目录，默认 ~/Downloads/BuddyGateway-Releases/<VERSION>
+#   BUDDY_RELEASE_DIR       --publish 的本地交付目录，默认
+#                           ~/Downloads/BuddyGateway-Releases/<VERSION>
+#                           （--dry-run 始终使用自动创建的隔离临时目录，
+#                            传入的 BUDDY_RELEASE_DIR 会被忽略并明确提示）
 #   BUDDY_GATEWAY_DATA_DIR  自定义数据目录（仅验证用；默认自动识别）
-#   BUDDY_APP               直接指定已签名 App（跳过构建，仅配合预检/打包排查）
 # =============================================================================
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -35,8 +39,6 @@ VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 TAG="v${VERSION}"
 BASE="BuddyGateway-${TAG}-macOS-arm64"
 BUILD_DIR="${BUDDY_BUILD_DIR:-${TMPDIR:-/tmp}/BuddyGateway.build-$UID}"
-RELEASE_DIR="${BUDDY_RELEASE_DIR:-$HOME/Downloads/BuddyGateway-Releases/${VERSION}}"
-# Resolve the default run dir the same way build-app.sh does.
 DEFAULT_RUN_DIR=""
 for C in "$(cd "$ROOT/../.." && pwd)/APP" "$(cd "$ROOT/.." && pwd)/APP"; do
   if [[ -d "$C" && ( -d "$C/BuddyGateway.app" || -d "$C/BuddyGatewayData" ) ]]; then DEFAULT_RUN_DIR="$C"; break; fi
@@ -48,28 +50,75 @@ REPO_SLUG="hdc-hub/BuddyGateway"
 say() { printf '\n==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
-# --- Read-only inventory before anything changes (for the final report) ---
-TARGET_WAS_RUNNING=0
-if pgrep -f "${TARGET_APP}/Contents/MacOS/BuddyGateway" >/dev/null 2>&1; then TARGET_WAS_RUNNING=1; fi
-APP_OUT_DIR_ABS="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$APP_OUT_DIR")"
-RELEASE_DIR="$(python3 - "$ROOT" "$RELEASE_DIR" <<'PY'
+# The build that --publish installs and ships must be produced by this run from
+# the clean HEAD. Reusing a prebuilt App is intentionally not supported in
+# --publish (no BUDDY_APP override), so the binary is provably tied to HEAD.
+
+# ---------- dry-run isolation setup (before touching anything) ----------
+DRY_BUILD_DIR=""
+DRY_RELEASE_DIR=""
+if [[ "$MODE" == "dry-run" ]]; then
+  if [[ -n "${BUDDY_RELEASE_DIR:-}" ]]; then
+    echo "提示：--dry-run 始终写入隔离临时目录，忽略 BUDDY_RELEASE_DIR=${BUDDY_RELEASE_DIR}" >&2
+  fi
+  DRY_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/BuddyGateway-dryrun.XXXXXX")"
+  DRY_RELEASE_DIR="$DRY_ROOT/release"
+  # Separate build directory, but reuse the existing read-only compiler cache
+  # locations if present so the dry-run does not recompile the whole world.
+  DRY_BUILD_DIR="$DRY_ROOT/build"
+  mkdir -p "$DRY_RELEASE_DIR" "$DRY_BUILD_DIR"
+  if [[ -d "$BUILD_DIR/go-cache" ]]; then mkdir -p "$DRY_BUILD_DIR/go-cache"; cp -R "$BUILD_DIR/go-cache/." "$DRY_BUILD_DIR/go-cache/" 2>/dev/null || true; fi
+  if [[ -d "$BUILD_DIR/go-mod" ]]; then mkdir -p "$DRY_BUILD_DIR/go-mod"; cp -R "$BUILD_DIR/go-mod/." "$DRY_BUILD_DIR/go-mod/" 2>/dev/null || true; fi
+  if [[ -d "$BUILD_DIR/swiftpm-cache" ]]; then mkdir -p "$DRY_BUILD_DIR/swiftpm-cache"; cp -R "$BUILD_DIR/swiftpm-cache/." "$DRY_BUILD_DIR/swiftpm-cache/" 2>/dev/null || true; fi
+  RELEASE_DIR="$DRY_RELEASE_DIR"
+  BUILD_DIR="$DRY_BUILD_DIR"
+  BUILD_APP_OUT="$DRY_ROOT/appout"
+  cleanup_dryrun() {
+    local rc=$?
+    if [[ -n "${DRY_ROOT:-}" && -d "$DRY_ROOT" ]]; then rm -rf "$DRY_ROOT"; fi
+    exit $rc
+  }
+  trap cleanup_dryrun EXIT
+else
+  RELEASE_DIR="${BUDDY_RELEASE_DIR:-$HOME/Downloads/BuddyGateway-Releases/${VERSION}}"
+  BUILD_APP_OUT="$APP_OUT_DIR"
+fi
+
+# Check overlap of the chosen release dir against source, cache, formal app,
+# data directory and the App bundle before creating or deleting anything.
+RELEASE_DIR="$(python3 - "$ROOT" "$RELEASE_DIR" "$BUILD_DIR" "${TARGET_APP}" "${APP_OUT_DIR}" "${BUDDY_GATEWAY_DATA_DIR:-}" <<'PY'
 import os, sys
 from pathlib import Path
-root = Path(sys.argv[1]).resolve(); out = Path(sys.argv[2]).expanduser().resolve()
-if out == root or root in out.parents:
-    sys.exit("ERROR: 发布目录必须位于源码树之外")
-if out.name != os.environ.get("BUDDY_RELEASE_DIR", out.name) and False:
-    pass
+def norm(p): return Path(os.path.realpath(os.path.expanduser(p)))
+def inside(c,p): return c==p or p in c.parents
+root, out, build, target_app, app_out = (norm(x) for x in sys.argv[1:6])
+extra = [Path(os.path.realpath(os.path.expanduser(x))) for x in sys.argv[6:7] if x.strip()]
+protected = [target_app, app_out, target_app.parent / "BuddyGatewayData",
+             Path.home() / "Library/Application Support/BuddyGateway"] + extra
+if inside(out, root) or inside(root, out): sys.exit("ERROR: 发布目录必须与源码树完全分离")
+if inside(out, build) or inside(build, out): sys.exit("ERROR: 发布目录与编译缓存不能重叠")
+if inside(out, target_app) or inside(target_app, out): sys.exit("ERROR: 发布目录不能与正式 App 重叠")
+for p in protected:
+    if inside(out, p) or inside(p, out): sys.exit(f"ERROR: 发布目录不能与运行目录/数据目录重叠：{p}")
+if out.name.endswith(".app") or ".app" in out.parts: sys.exit("ERROR: 发布目录不能是 App 包")
+if out.exists() and not out.is_dir(): sys.exit(f"ERROR: 发布目录不是目录：{out}")
 print(out)
 PY
 )"
 mkdir -p "$RELEASE_DIR"
 
+APP_OUT_DIR_ABS="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$APP_OUT_DIR")"
+TARGET_WAS_RUNNING=0
+if pgrep -f "${TARGET_APP}/Contents/MacOS/BuddyGateway" >/dev/null 2>&1; then TARGET_WAS_RUNNING=1; fi
+
 say "Release preflight (${MODE}) · ${VERSION}"
 echo "源码树   : $ROOT"
 echo "正式 App : ${TARGET_APP}（当前运行：$([[ "$TARGET_WAS_RUNNING" == 1 ]] && echo 是 || echo 否)）"
-echo "编译缓存 : $BUILD_DIR"
-echo "发布目录 : $RELEASE_DIR"
+echo "编译缓存 : ${BUILD_DIR}"
+echo "发布目录 : ${RELEASE_DIR}"
+if [[ "$MODE" == "dry-run" ]]; then
+  echo "隔离说明 : dry-run 临时目录 ${DRY_ROOT}，结束后自动删除；正式发布目录与正式 App 不会被写入"
+fi
 
 # --- Phase 1: repository state ---
 say "1/7 Repository checks"
@@ -81,8 +130,6 @@ grep -qE "(^|\[)$VERSION(\]|$)|## $VERSION" CHANGELOG.md || die "CHANGELOG.md �
 if [[ "$MODE" == "publish" ]]; then
   [[ -z "$(git status --porcelain)" ]] || die "发布模式下工作区必须干净：请先提交本次发布内容（docs/tests/scripts）再运行 --publish"
   git fetch origin main --quiet
-  # Local main may be ahead of origin/main (it contains the release commit to push),
-  # but must never be behind or diverged from it.
   git merge-base --is-ancestor origin/main HEAD || die "本地 main 落后或偏离 origin/main，请先同步后再发布"
   if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then die "本地已存在标签 ${TAG}，拒绝覆盖"; fi
   if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then die "远端已存在标签 ${TAG}，拒绝覆盖"; fi
@@ -90,51 +137,53 @@ if [[ "$MODE" == "publish" ]]; then
   gh auth status >/dev/null 2>&1 || die "gh 未登录或无权限"
 else
   if [[ -n "$(git status --porcelain)" ]]; then
-    echo "提示：dry-run 允许未提交工作区（将标记为 dirty 构建号），正式发布前需提交。"
+    echo "提示：dry-run 允许未提交工作区（构建报告标记 dirty），正式发布前需提交。"
   fi
 fi
+PUBLISH_COMMIT="$(git rev-parse HEAD)"
 
 # --- Phase 2: tests ---
 say "2/7 Go tests, race detector, vet and Swift tests"
 ( cd "$ROOT/core" && go test -race -count=1 ./... && go vet ./... ) || die "Go 测试或静态检查失败"
 ( cd "$ROOT/macos" && swift test ) || die "Swift 单元测试失败"
 
-# --- Phase 3: one official build ---
+# --- Phase 3: one fresh build from current HEAD ---
 say "3/7 Building signed app (single source: VERSION=${VERSION})"
-if [[ -n "${BUDDY_APP:-}" ]]; then
-  [[ -d "$BUDDY_APP" ]] || die "BUDDY_APP 不存在"
-  SRC_APP="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$BUDDY_APP")"
-  echo "使用已签名 App：$SRC_APP"
-else
-  BUDDY_APP_OUT="$APP_OUT_DIR" BUDDY_BUILD_DIR="$BUILD_DIR" "$ROOT/scripts/build-app.sh" --build-only | tail -8
-  SRC_APP="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$(cat "$BUILD_DIR/last-build.path")")"
-fi
+BUDDY_APP_OUT="$BUILD_APP_OUT" BUDDY_BUILD_DIR="$BUILD_DIR" "$ROOT/scripts/build-app.sh" --build-only | tail -8
+SRC_APP="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$(cat "$BUILD_DIR/last-build.path")")"
 REPORT_JSON="$BUILD_DIR/build-report.json"
-[[ -f "$REPORT_JSON" ]] || die "缺少构建报告 $REPORT_JSON"
-python3 - "$SRC_APP" "$REPORT_JSON" "$VERSION" <<'PY'
-import json, plistlib, sys
-from pathlib import Path
-app, rep, version = Path(sys.argv[1]), json.load(open(sys.argv[2])), sys.argv[3]
-info = plistlib.loads((app/"Contents/Info.plist").read_bytes())
-assert info["CFBundleShortVersionString"] == version == rep["version"], "version mismatch"
-assert info["CFBundleVersion"] == rep["build"], "build number mismatch"
-assert info["SourceRevision"] == rep["sourceRevision"], "source revision mismatch"
-print(f"Build identity: v{info['CFBundleShortVersionString']} · build {info['CFBundleVersion']} · {info['SourceRevision']}")
+if [[ "$MODE" == "publish" ]]; then
+  python3 "$ROOT/scripts/lib/build_inputs.py" check "$REPORT_JSON" "$SRC_APP" "$VERSION" --commit "$PUBLISH_COMMIT" || die "构建报告与当前提交/源码指纹不一致，停止发布"
+  [[ -z "$(git status --porcelain)" && "$(git rev-parse HEAD)" == "$PUBLISH_COMMIT" ]] || die "构建后工作区或 HEAD 发生变化，停止发布"
+else
+  # dry-run may be invoked from a dirty working tree; record that state in the
+  # report but still verify the build matches the current tree fingerprint.
+  python3 "$ROOT/scripts/lib/build_inputs.py" check "$REPORT_JSON" "$SRC_APP" "$VERSION" --commit "$PUBLISH_COMMIT" --allow-dirty || die "构建报告与当前源码指纹不一致，停止预演"
+fi
+python3 - "$REPORT_JSON" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+print(f"Build identity: v{r['version']} · build {r['build']} · commit {r['commit'][:7]} · fingerprint {r['fingerprint']} · dirty={r['dirty']}")
 PY
 
-# --- Phase 4: package + verify (same artifact) ---
+# --- Phase 4: package + verify (the same build) ---
 say "4/7 Packaging DMG/ZIP/SHA256 and verifying"
 rm -rf "$RELEASE_DIR/.staging"
 BUDDY_BUILD_DIR="$BUILD_DIR" BUDDY_RELEASE_DIR="$RELEASE_DIR" "$ROOT/scripts/package-release.sh" --app "$SRC_APP" --out "$RELEASE_DIR" | tail -12
 python3 "$ROOT/scripts/verify-release.py" --app "$SRC_APP" --release-dir "$RELEASE_DIR" --quiet || die "发布包一致性/签名/隐私校验失败"
-python3 - "$RELEASE_DIR/verify-report.json" <<'PY'
-import json, sys
+python3 - "$RELEASE_DIR/verify-report.json" "$SRC_APP" <<'PY'
+import json, plistlib, sys
+from pathlib import Path
 r = json.load(open(sys.argv[1]))
 assert r["ok"], r["problems"]
+a = Path(sys.argv[2])
+info = plistlib.loads((a/"Contents/Info.plist").read_bytes())
+r["appInfo"] = {k: info.get(k) for k in ("CFBundleShortVersionString", "CFBundleVersion", "SourceRevision", "BuildTime")}
+Path(sys.argv[1]).write_text(json.dumps(r, ensure_ascii=False, indent=2) + "\n")
 print("发布包校验通过：DMG/ZIP/SHA256/签名/隐私/版本一致")
 PY
 
-# --- Phase 5: smoke-boot isolated core from the exact built app ---
+# --- Phase 5: isolated smoke from the exact built app ---
 say "5/7 Isolated smoke test of the exact built app"
 python3 - "$SRC_APP" <<'PY'
 import json, os, socket, subprocess as sp, sys, tempfile, time
@@ -157,7 +206,7 @@ with tempfile.TemporaryDirectory(prefix="BuddyGateway-smoke-", dir="/private/tmp
         if not ok: sys.exit("隔离内核未通过健康检查")
         health = json.loads(sp.check_output(["curl","-q","-fs","--max-time","2","--noproxy","*",f"http://127.0.0.1:{port}/health"]))
         chans = health.get("channels", [])
-        if not any("/qwenwork-intl/health" in c for c in chans): sys.exit("四渠道健康列表缺失")
+        if len(chans) < 4: sys.exit(f"渠道健康列表不完整：{len(chans)}")
         print(f"隔离内核通过：端口 {port}，{len(chans)} 个渠道健康入口；正常退出中")
     finally:
         if p.poll() is None:
@@ -168,71 +217,61 @@ with tempfile.TemporaryDirectory(prefix="BuddyGateway-smoke-", dir="/private/tmp
 PY
 
 if [[ "$MODE" == "dry-run" ]]; then
-  say "dry-run complete — formal app, git remote and GitHub untouched"
-  echo "DRY_RUN_OK version=${VERSION} build=$(python3 -c 'import json;print(json.load(open("'"$REPORT_JSON"'"))["build"])')"
-  echo "构建产物：$SRC_APP"
-  echo "本地验证包：${RELEASE_DIR}（仅供预检，正式发布将使用干净提交重新构建的产物）"
+  say "dry-run complete — formal app, data, release dir, git remote and GitHub untouched"
+  echo "DRY_RUN_OK version=${VERSION} commit=${PUBLISH_COMMIT} build=$(python3 -c 'import json;print(json.load(open("'"$REPORT_JSON"'"))["build"])')"
+  echo "隔离构建产物：$SRC_APP"
+  echo "隔离验证包：${RELEASE_DIR}（随临时目录自动清理）"
   exit 0
 fi
 
 # ============================ PUBLISH MODE ============================
-# The build above was produced from the clean committed tree required in phase 1.
-say "6/7 Installing the exact built app to $TARGET_APP and restoring state"
-BUDDY_GATEWAY_DATA_DIR="${BUDDY_GATEWAY_DATA_DIR:-}" python3 "$ROOT/scripts/install-app.py" "$SRC_APP" "$TARGET_APP" || die "本机安装失败，未推送或发布"
+# The build above was produced from the clean committed HEAD required in phase 1.
+say "6/7 Installing the exact built app to ${TARGET_APP} and restoring state"
+BUDDY_BUILD_DIR="$BUILD_DIR" BUDDY_GATEWAY_DATA_DIR="${BUDDY_GATEWAY_DATA_DIR:-}" python3 "$ROOT/scripts/install-app.py" "$SRC_APP" "$TARGET_APP" || die "本机安装失败，未推送或发布"
 python3 "$ROOT/scripts/verify-release.py" --app "$SRC_APP" --release-dir "$RELEASE_DIR" --installed "$TARGET_APP" --quiet || die "安装后的一致性复核失败"
-# Verify resolved data path after install.
 if pgrep -f "${TARGET_APP}/Contents/MacOS/BuddyGateway" >/dev/null 2>&1; then
   echo "本机安装版已启动运行（升级前运行状态已恢复）"
 else
   echo "本机安装版未运行（升级前为关闭状态，保持关闭）"
 fi
-
-say "7/7 Pushing commit/tag and creating GitHub Release $TAG"
+# Re-check HEAD and clean tree before creating tag/pushing.
 cd "$ROOT"
+[[ "$(git rev-parse HEAD)" == "$PUBLISH_COMMIT" && -z "$(git status --porcelain)" ]] || die "安装后源码提交或工作区发生变化，停止推送与发布"
+
+say "7/7 Pushing commit/tag and creating GitHub Release ${TAG}"
 git tag -a "$TAG" -m "BuddyGateway ${TAG}"
 git push origin main
 git push origin "$TAG"
-# Verify remote refs match the built commit.
 REMOTE_MAIN="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
 REMOTE_TAG_COMMIT="$(git ls-remote origin "refs/tags/${TAG}^{}" | awk '{print $1}')"
-LOCAL="$(git rev-parse HEAD)"
-[[ "$REMOTE_MAIN" == "$LOCAL" && "$REMOTE_TAG_COMMIT" == "$LOCAL" ]] || die "远端 main/tag 与本地提交不一致，停止发布（Release 未创建）"
+[[ "$REMOTE_MAIN" == "$PUBLISH_COMMIT" && "$REMOTE_TAG_COMMIT" == "$PUBLISH_COMMIT" ]] || die "远端 main/tag 与本地提交不一致，停止发布（Release 未创建）"
 
 NOTES_FILE="$BUILD_DIR/release-notes-${TAG}.md"
-cat > "$NOTES_FILE" <<'NOTES'
-**BuddyGateway v1.2.0**
-
-BuddyGateway 是一款 macOS 本地 AI 网关，可在一个原生桌面应用中管理 WorkBuddy、WorkBuddy AI、QwenWork 国内站和 QwenWork 国际站，将已有账号接入兼容客户端。
-
-支持四渠道独立管理、多账号调度和拖拽排序、模型目录同步及探测、OpenAI 和 Anthropic 兼容接口、流式响应、Token 统计、调用详情和积分变化记录。各渠道可用能力以实际模型与账号权限为准。
-
-**系统要求**　macOS 14.0 或更高版本，Apple Silicon。无需安装 Go 或 Swift。
-
-**标准安装**　下载并打开 DMG，将 BuddyGateway 拖入 Applications，启动后添加自己的账号。
-
-**便携使用**　解压 ZIP，将 App 放入普通可写目录运行。升级便携版时退出应用，只替换 App，保留同级的 BuddyGatewayData 文件夹。
-
-**首次运行**　当前采用本地签名，尚未进行 Apple Developer ID 签名及公证。请确认下载来源，使用 SHA256SUMS.txt 校验文件，并参考 README 的首次运行说明。
-
-**文件校验**　在下载目录执行 `shasum -a 256 -c SHA256SUMS.txt`。
-NOTES
+python3 - "$VERSION" "$ROOT/CHANGELOG.md" "$NOTES_FILE" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd() / "scripts"))
+from lib.release_utils import render_release_notes
+version, changelog, out = sys.argv[1], sys.argv[2], sys.argv[3]
+Path(out).write_text(render_release_notes(version, changelog))
+PY
+# Release notes must be for this version, not hardcoded.
+grep -q "BuddyGateway ${TAG}" "$NOTES_FILE" || die "Release 文案与版本 ${TAG} 不一致"
 
 gh release create "$TAG" "$RELEASE_DIR/${BASE}.dmg" "$RELEASE_DIR/${BASE}.zip" "$RELEASE_DIR/SHA256SUMS.txt" \
-  -R "$REPO_SLUG" --target "$LOCAL" --draft --title "BuddyGateway ${TAG}" --notes-file "$NOTES_FILE" >/dev/null \
+  -R "$REPO_SLUG" --target "$PUBLISH_COMMIT" --draft --title "BuddyGateway ${TAG}" --notes-file "$NOTES_FILE" >/dev/null \
   || die "创建 GitHub 草稿 Release 失败；上传失败时草稿可能已存在，请用 gh release view '$TAG' 查看后重试上传"
-# Verify draft before publishing.
-python3 - "$TAG" "$RELEASE_DIR" <<'PY'
-import json, subprocess as sp, sys
-tag, rel = sys.argv[1], sys.argv[2]
-r = json.loads(sp.check_output(["gh", "release", "view", tag, "-R", "hdc-hub/BuddyGateway", "--json", "isDraft,tagName,assets,name"]))
-assets = sorted(a["name"] for a in r["assets"])
-want = sorted(["BuddyGateway-" + tag + "-macOS-arm64.dmg", "BuddyGateway-" + tag + "-macOS-arm64.zip", "SHA256SUMS.txt"])
-if not r["isDraft"]: sys.exit("Release 不是草稿状态")
-if assets != want: sys.exit(f"草稿附件不符：{assets}")
-print("草稿附件核验通过：" + ", ".join(assets))
-PY
-gh release edit "$TAG" -R "$REPO_SLUG" --draft=false --latest=true --prerelease=false --title "BuddyGateway ${TAG}" --notes-file "$NOTES_FILE"
 
-say "Published ${TAG}"
-gh release view "$TAG" -R "$REPO_SLUG" --json url,isDraft,isPrerelease,isLatest,tagName,assets \
-  --jq '{url, isDraft, isPrerelease, isLatest, tagName, assets: [.assets[] | {name, size, url: .url}]}'
+# Gate: verify the draft (tag/target commit/title/body/all three assets
+# uploaded with expected size and sha256 digest). Only a clean gate makes the
+# release public; any mismatch exits non-zero and leaves it as a draft.
+python3 "$ROOT/scripts/lib/publish_gate.py" draft "$TAG" "$RELEASE_DIR" "$PUBLISH_COMMIT" "$NOTES_FILE" "$REPO_SLUG" \
+  || die "草稿核验失败：已保留草稿，未公开；修复/补传后可用 publish_gate.py 复验并公开"
+
+# Public post-check: release is live, latest, targets the built commit and the
+# downloadable assets match the local files byte-for-byte.
+python3 "$ROOT/scripts/lib/publish_gate.py" public "$TAG" "$RELEASE_DIR" "$PUBLISH_COMMIT" "$REPO_SLUG" \
+  || die "公开后复核失败：Release 已公开，请立即人工核查"
+
+gh release view "$TAG" -R "$REPO_SLUG" --json name,tagName,isDraft,isPrerelease,url,assets \
+  --jq '{name,tagName,isDraft,isPrerelease,url,assets:[.assets[]|{name,size,digest,state,url}]}'

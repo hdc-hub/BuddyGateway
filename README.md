@@ -305,7 +305,7 @@ cd BuddyGateway
 open "$(cat "${TMPDIR:-/tmp}/BuddyGateway.build-$(id -u)/last-build.path")"
 ```
 
-- `--build-only` 只执行 Go 内核 + SwiftUI Release 编译、打包、arm64 与签名校验，把 `BuddyGateway.app` 留在 `$BUDDY_BUILD_DIR/BuddyGateway.app`（路径写入 `$BUDDY_BUILD_DIR/last-build.path`），不触碰 `BUDDY_APP_OUT` 指定的运行目录，适合测试和打包。
+- `--build-only` 只执行 Go 内核 + SwiftUI Release 编译、打包、arm64 与签名校验，把 `BuddyGateway.app` 留在 `$BUDDY_BUILD_DIR/BuddyGateway.app`（路径写入 `$BUDDY_BUILD_DIR/last-build.path`），不触碰 `BUDDY_APP_OUT` 指定的运行目录，适合测试和打包。源码指纹只按 Git 跟踪且未被忽略的构建输入计算（`scripts/lib/fingerprint.py`），`__pycache__`、`.DS_Store`、编译缓存不会影响指纹；构建报告记录完整 HEAD、`dirty` 标记与指纹。
 - 不带参数的 `./scripts/build-app.sh` 会构建**同一份**产物并用 `scripts/install-app.py` 替换本机 App。升级前自动做隔离内核冒烟测试；正在运行的旧版会退出并在新版健康检查通过后恢复运行，原本关闭的保持关闭；失败自动恢复旧版，成功后清理临时备份。
 - `scripts/package-release.sh` 从指定/上次构建的已签名 App 生成 DMG、ZIP 和 SHA256SUMS：`BUDDY_APP=/path/to/BuddyGateway.app BUDDY_RELEASE_DIR=~/Downloads/BuddyGateway-Releases/1.2.0 ./scripts/package-release.sh`（默认输出 `~/Downloads/BuddyGateway-Releases/<VERSION>/`）。
 - 目录变量：
@@ -316,7 +316,8 @@ open "$(cat "${TMPDIR:-/tmp}/BuddyGateway.build-$(id -u)/last-build.path")"
 | `BUDDY_BUILD_DIR` | 编译缓存与临时构建产物 | `$TMPDIR/BuddyGateway.build-<UID>` |
 | `BUDDY_RELEASE_DIR` | 本地交付文件（DMG/ZIP/SHA256SUMS）目录 | `~/Downloads/BuddyGateway-Releases/<VERSION>` |
 | `BUDDY_GATEWAY_DATA_DIR` | 运行时数据目录（App 与安装器都识别） | 按「两种运行模式」自动选择 |
-| `BUDDY_APP` | 直接指定已签名 App 供打包/校验（`package-release.sh`、`release.sh --dry-run`） | 上次构建或默认运行目录 |
+| `BUDDY_RELEASE_DIR`（`--dry-run` 时） | 被忽略：预演始终在新建的隔离临时目录中打包，结束后删除，绝不修改正式发布目录或本地已验收产物 | — |
+| `BUDDY_APP` | 仅用于 `package-release.sh` / `verify-release.py` 指定已签名 App 供打包或排查；**`release.sh --publish` 禁止复用外部 App**，始终从当前干净 HEAD 重新构建 | 上次构建或默认运行目录 |
 
 在仓库根目录执行以下命令，分别检查内核和界面，并用隔离环境自测安装/回滚逻辑（不会改动正式 App、数据或 GitHub）：
 
@@ -325,6 +326,7 @@ open "$(cat "${TMPDIR:-/tmp}/BuddyGateway.build-$(id -u)/last-build.path")"
 (cd macos && swift test && swift build -c release)
 ./scripts/build-app.sh --build-only
 ./scripts/selftest.py
+./scripts/release-selftest.py   # 发布整改自测：指纹稳定性、dry-run 隔离、提交/指纹锁定、动态文案与草稿门禁
 ```
 
 - [Go 内核](core/) 负责 OAuth、账号调度、协议转换、上游调用和 SQLite 统计。
@@ -341,9 +343,11 @@ open "$(cat "${TMPDIR:-/tmp}/BuddyGateway.build-$(id -u)/last-build.path")"
 ./scripts/release.sh --publish    # 正式发布
 ```
 
-`--publish` 会依次：校验工作区干净且本地 `main` 与远端一致；运行 Go（`-race`、`vet`）与 Swift 测试；用 `VERSION` 做一次干净的 Release 构建并完成签名/arm64 检查；打包 DMG/ZIP/SHA256SUMS 并校验一致性、签名与隐私；用**同一份**构建安装/更新本机 App、恢复升级前运行状态并复核；然后创建 `v<版本>` 标签并推送 `main` 与标签，上传三个附件为草稿，核对附件与目标提交后公开为 Latest 稳定版（非预发布）。任一阻断失败都会停止后续上线步骤。
+`--dry-run` 会在新建的隔离临时目录（`$TMPDIR/BuddyGateway-dryrun.*`）里完成测试、构建、打包与全部校验，结束后自动删除；即使设置了 `BUDDY_RELEASE_DIR` 也会被忽略并提示。它不会替换正式 App、不写正式数据、不改正式发布目录、不推送、不建标签或改动 GitHub。
 
-失败后继续：若创建了提交或推送之前失败，修复后重新运行 `--publish`；如果标签已推送但草稿附件上传失败，用 `gh release view v<版本> -R hdc-hub/BuddyGateway` 查看草稿，按提示补传附件后执行 `gh release edit v<版本> -R hdc-hub/BuddyGateway --draft=false --latest=true --prerelease=false`。已公开的版本不得用另一套二进制覆盖，发现问题先记录现状再另发新版本。
+`--publish` 会依次：校验工作区干净且 `origin/main` 是 HEAD 祖先（即本地可以领先于远端，发布提交由脚本推送）；运行 Go（`-race`、`vet`）与 Swift 测试；由 `scripts/build-app.sh --build-only` 从当前 HEAD **重新构建**唯一一份产物，并核验构建报告/App 的提交、版本、指纹与本工作区一致（禁止复用外部 `BUDDY_APP`）；打包 DMG/ZIP/SHA256SUMS 并校验一致性、签名与隐私；用**同一份**构建安装/更新本机 App、恢复升级前运行状态并复核；确认 HEAD 与工作区未变后创建并推送 `v<版本>` 标签、推送 `main`；Release 标题与正文由 `VERSION` 和 `CHANGELOG.md` 对应版本条目生成（不写死版本号）；创建草稿后核对目标提交、标题、三附件均为 `uploaded` 且大小与 SHA-256 摘要一致；再公开为 Latest 稳定版（非预发布）；公开后重新通过下载地址获取三个附件并逐字节校验。
+
+失败后继续：若安装/推送之前失败，修复后重新运行 `--publish`；如果标签已推送但草稿创建或附件上传失败，用 `gh release view v<版本> -R hdc-hub/BuddyGateway` 查看草稿，按提示补传附件，核对附件大小/摘要后执行 `gh release edit v<版本> -R hdc-hub/BuddyGateway --draft=false --latest=true --prerelease=false`。已公开的版本不得用另一套二进制覆盖，发现问题先记录现状再另发新版本。
 
 ## 更新日志
 
