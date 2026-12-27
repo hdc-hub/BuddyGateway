@@ -58,36 +58,88 @@ def read_info(app: Path) -> dict:
         fail(f"无法读取 Info.plist：{app} ({exc})")
 
 
-# Extended attributes injected by macOS/desktop sync services after a bundle is
-# copied. They are metadata, not signed content: strict codesign reports
-# "resource fork, Finder information, or similar detritus not allowed". We
-# strip only these system keys before the signature check; arbitrary user
-# xattrs (for example quarantine) are never touched.
-SYSTEM_DETRITUS_XATTRS = ("com.apple.FinderInfo", "com.apple.fileprovider.fpfs#P", "com.apple.macl")
+# Extended attributes injected by macOS/desktop sync services after a bundle
+# is copied. They are metadata, not signed content: strict codesign reports
+# "resource fork, Finder information, or similar detritus not allowed". The
+# task's release notes require distinguishing this from a real signature
+# change. The direct strict check is always attempted first; only when its
+# sole failure is that known detritus do we verify an isolated copy with all
+# extended attributes cleared (never modifying the installed app or system
+# security settings).
+DETRITUS_MARKER = "resource fork, Finder information, or similar detritus not allowed"
 
 
-def strip_system_detritus(app: Path) -> list[str]:
-    """Remove known system-injected xattrs inside app; never follow symlinks."""
-    removed: list[str] = []
+def _codesign(app: Path, strict: bool = True) -> sp.CompletedProcess:
+    cmd = ["codesign", "--verify", "--deep", "--verbose=2"]
+    if strict:
+        cmd.append("--strict")
+    cmd.append(str(app))
+    return sp.run(cmd, capture_output=True, text=True)
+
+
+def signature_check(app: Path) -> dict:
+    """Strict-verify signature content, tolerating system-injected metadata.
+
+    Returns {ok, direct_ok, metadata_detritus, detail, verified_path}.
+    ok is True only when signature content is untouched: direct strict pass,
+    or (when direct failed solely because of FinderInfo detritus) a strict
+    pass on a temp copy with extended attributes cleared. A genuine bad
+    signature (modified binary/plist/CodeResources) never passes.
+    """
+    app = Path(os.path.abspath(app))
+    res = _codesign(app)
+    direct_detail = (res.stderr or res.stdout).strip()
+    if res.returncode == 0:
+        return {"ok": True, "direct_ok": True, "metadata_detritus": False,
+                "detail": direct_detail, "verified_path": str(app)}
+    if DETRITUS_MARKER not in direct_detail:
+        return {"ok": False, "direct_ok": False, "metadata_detritus": False,
+                "detail": direct_detail, "verified_path": str(app)}
+    # Confirm signature content on a copy stripped of all xattrs.
+    copied_detail = ""
+    copied_ok = False
+    with tempfile.TemporaryDirectory(prefix="BuddyGateway-sigverify-", dir="/private/tmp") as tmp:
+        copy = Path(tmp) / app.name
+        cp = sp.run(["ditto", "--norsrc", str(app), str(copy)], capture_output=True, text=True)
+        if cp.returncode == 0:
+            sp.run(["xattr", "-cr", str(copy)], capture_output=True, text=True)
+            r2 = sp.run(["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(copy)],
+                        capture_output=True, text=True)
+            copied_ok = r2.returncode == 0
+            copied_detail = (r2.stderr or r2.stdout).strip()
+        else:
+            copied_detail = f"无法复制用于签名内容核对：{cp.stderr.strip()}"
+    if copied_ok:
+        return {
+            "ok": True, "direct_ok": False, "metadata_detritus": True,
+            "detail": "原位严格校验被系统同步元数据阻断：" + direct_detail +
+                      "；去除扩展属性后的副本严格校验通过：" + copied_detail,
+            "verified_path": "metadata-stripped copy of " + str(app),
+        }
+    return {
+        "ok": False, "direct_ok": False, "metadata_detritus": True,
+        "detail": "原位严格校验失败：" + direct_detail + "；去除元数据的副本仍失败：" + copied_detail,
+        "verified_path": str(app),
+    }
+
+
+def strip_system_detritus(app: Path) -> None:
+    """Best-effort removal of system-injected xattrs inside app (no symlink follow)."""
     app = Path(os.path.abspath(app))
     if not app.is_dir():
-        return removed
-    targets = [app]
+        return
     for base, dirs, files in os.walk(app):
-        for name in dirs + files:
-            targets.append(Path(base) / name)
-    for target in targets:
-        for attr in SYSTEM_DETRITUS_XATTRS:
-            try:
-                if hasattr(os, "listxattr") and attr in os.listxattr(target, follow_symlinks=False):
-                    os.removexattr(target, attr, follow_symlinks=False)
-                    removed.append(f"{target}:{attr}")
-            except OSError:
-                pass
-    return removed
+        for name in [basename for basename in dirs + files]:
+            target = Path(base) / name
+            for attr in ("com.apple.FinderInfo", "com.apple.fileprovider.fpfs#P", "com.apple.macl"):
+                try:
+                    if hasattr(os, "listxattr") and attr in os.listxattr(target, follow_symlinks=False):
+                        os.removexattr(target, attr, follow_symlinks=False)
+                except OSError:
+                    pass
 
 
-def verify(app: Path, *, strict: bool = False, check_arch: bool = True) -> dict:
+def verify(app: Path, *, strict: bool = False, check_arch: bool = True, keep_signature: list | None = None) -> dict:
     app = norm(app)
     if not app.is_dir() or not app.name.endswith(".app"):
         fail(f"不是 App 包：{app}")
@@ -98,25 +150,16 @@ def verify(app: Path, *, strict: bool = False, check_arch: bool = True) -> dict:
     core = app / "Contents" / "Resources" / "buddy-core"
     if not os.access(exe, os.X_OK) or not os.access(core, os.X_OK):
         fail(f"应用包缺少可执行文件：{app}")
-    strip_system_detritus(app)
-    cmd = ["codesign", "--verify", "--deep", "--verbose=2"]
-    if strict:
-        cmd.append("--strict")
-    cmd.append(app)
-    res = sp.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        text = (res.stderr or res.stdout).strip()
-        if "resource fork, Finder information, or similar detritus not allowed" in text:
-            # A desktop sync service re-attached FinderInfo between stripping and
-            # verification. Retry once after stripping again; if it still fails,
-            # report clearly instead of weakening the check.
-            strip_system_detritus(app)
-            res = sp.run(cmd, capture_output=True, text=True)
-            if res.returncode != 0:
-                fail("签名校验失败：系统同步服务反复写入 FinderInfo 元数据，未能完成严格校验：\n" + (res.stderr or res.stdout).strip()
-                     + "\n请暂时暂停该目录的文件同步后重试；签名内容未被改动。")
-        else:
-            fail(f"签名校验失败：{app}\n{text}")
+    sig = signature_check(app) if strict else {"ok": _codesign(app, strict=strict).returncode == 0,
+                                              "direct_ok": _codesign(app, strict=strict).returncode == 0,
+                                              "metadata_detritus": False, "detail": ""}
+    if keep_signature is not None:
+        keep_signature.append({"app": str(app), **sig})
+    if not sig["ok"]:
+        fail(f"签名校验失败：{app}\n{sig['detail']}")
+    if sig["metadata_detritus"]:
+        log(f"提示：{app} 被桌面文件同步服务写入了 FinderInfo 元数据；"
+            f"签名内容已在去除系统元数据的副本上通过严格校验，签名内容未变。")
     if check_arch:
         for binary in (exe, core):
             out = sp.run(["lipo", "-archs", binary], capture_output=True, text=True)
@@ -369,7 +412,8 @@ def install(build: Path, target: Path, *, dry_run: bool = False, env: dict[str, 
     target = norm(target)
     log(f"构建产物：{build}")
     log(f"目标位置：{target}")
-    info = verify(build, strict=True)
+    sig_checks: list[dict] = []
+    info = verify(build, strict=True, keep_signature=sig_checks)
     smoke_info = smoke(build)
     log(f"新构建验证通过：v{info.get('CFBundleShortVersionString')} build {info.get('CFBundleVersion')}；"
         f"内核试运行端口 {smoke_info['port']}、四渠道健康列表完整")
@@ -403,7 +447,7 @@ def install(build: Path, target: Path, *, dry_run: bool = False, env: dict[str, 
 
     try:
         sp.run(["ditto", "--norsrc", str(build), str(new_bundle)], check=True)
-        verify(new_bundle, strict=True)
+        verify(new_bundle, strict=True, keep_signature=sig_checks)
 
         procs = processes_for(target)
         restart = bool(procs["gui"])
@@ -421,10 +465,18 @@ def install(build: Path, target: Path, *, dry_run: bool = False, env: dict[str, 
         if target.exists():
             target.rename(old_bundle)
         new_bundle.rename(target)
-        verify(target, strict=True)
+        verify(target, strict=True, keep_signature=sig_checks)
         diff = sp.run(["diff", "-qr", str(build), str(target)], capture_output=True, text=True)
         if diff.returncode != 0:
             fail(f"替换后的应用与构建产物不一致：{diff.stdout.strip()[:200]}")
+        # Persist the signature verification record (including whether system
+        # metadata was added by a desktop sync service) for the release report.
+        try:
+            Path(os.environ.get("BUDDY_BUILD_DIR", os.path.join(os.environ.get("TMPDIR", "/tmp"), f"BuddyGateway.build-{os.getuid()}"))).joinpath("signature-verification.json").write_text(
+                json.dumps({"version": info.get("CFBundleShortVersionString"), "build": info.get("CFBundleVersion"),
+                            "checks": sig_checks}, ensure_ascii=False, indent=2) + "\n")
+        except OSError:
+            pass
 
         if restart:
             env_override = (env.get("BUDDY_GATEWAY_DATA_DIR") or "").strip() or None
@@ -433,8 +485,12 @@ def install(build: Path, target: Path, *, dry_run: bool = False, env: dict[str, 
             wait_ready(data_dir, lambda: bool(processes_for(target)["gui"]), timeout=40.0)
             log(f"启动后健康检查通过：{data_dir / 'admin.sock'}")
         committed = True
+        detritus = any(c.get("metadata_detritus") for c in sig_checks)
+        if detritus:
+            log("签名核验记录：原位严格校验因系统同步服务注入的 FinderInfo 元数据失败；已在清除元数据的副本上通过严格校验，签名内容与构建产物一致（已保存 signature-verification.json）。")
         log(f"安装成功：{target}（版本 {info.get('CFBundleShortVersionString')}，构建 {info.get('CFBundleVersion')}）")
-        return {"mode": mode, "data_dir": str(data_dir), "info": info, "restarted": restart}
+        return {"mode": mode, "data_dir": str(data_dir), "info": info, "restarted": restart,
+                "signature_metadata_detritus": detritus}
     except BaseException as exc:  # noqa: BLE001
         log(f"安装失败，开始恢复：{exc}")
         # Stop a newly started target before moving it aside. Give a just

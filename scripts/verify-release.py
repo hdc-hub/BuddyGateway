@@ -110,8 +110,34 @@ def tree_digest(app: Path, *, exclude_signature: bool = False) -> dict:
 
 
 def codesign_check(app: Path) -> tuple[bool, str]:
+    """Strict verification that distinguishes signature content from desktop metadata.
+
+    Ad-hoc verification on a directory watched by a desktop file sync service
+    can fail only because `com.apple.FinderInfo` was injected after copying.
+    In that case the signature content is verified on a temp copy with xattrs
+    cleared (never modifying the original or system settings); the result notes
+    the metadata condition explicitly.
+    """
     r = run(["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)], text=True)
-    return r.returncode == 0, (r.stderr or r.stdout).strip()
+    detail = (r.stderr or r.stdout).strip()
+    if r.returncode == 0:
+        return True, detail
+    marker = "resource fork, Finder information, or similar detritus not allowed"
+    if marker not in detail:
+        return False, detail
+    with tempfile.TemporaryDirectory(prefix="BuddyGateway-sigverify-", dir="/private/tmp") as tmp:
+        copy = Path(tmp) / app.name
+        cp = run(["ditto", "--norsrc", str(app), str(copy)], text=True)
+        if cp.returncode != 0:
+            return False, detail + f"\n无法复制供签名内容核对：{cp.stderr.strip()}"
+        run(["xattr", "-cr", str(copy)], text=True)
+        r2 = run(["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(copy)], text=True)
+        detail2 = (r2.stderr or r2.stdout).strip()
+        if r2.returncode == 0:
+            return True, ("原位严格校验被系统同步元数据阻断：" + detail +
+                          "；去除扩展属性后的副本严格校验通过：" + detail2 +
+                          "（签名内容未改动，仅系统注入元数据）")
+        return False, detail + "\n去元数据副本仍失败：" + detail2
 
 
 def arch_check(app: Path) -> dict:
