@@ -1,6 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 
+# Never write __pycache__/*.pyc into the source tree during release tasks.
+export PYTHONDONTWRITEBYTECODE=1
+
 # =============================================================================
 # BuddyGateway 构建与安装
 #

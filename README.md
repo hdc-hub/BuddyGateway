@@ -326,7 +326,7 @@ open "$(cat "${TMPDIR:-/tmp}/BuddyGateway.build-$(id -u)/last-build.path")"
 (cd macos && swift test && swift build -c release)
 ./scripts/build-app.sh --build-only
 ./scripts/selftest.py
-./scripts/release-selftest.py   # 发布整改自测：指纹稳定性、dry-run 隔离、提交/指纹锁定、动态文案与草稿门禁
+python3 -Bu scripts/release-selftest.py   # 发布自测：指纹稳定性、dry-run 隔离、提交/指纹锁定、安装前终检、动态文案与草稿门禁（可在干净克隆连续运行）
 ```
 
 - [Go 内核](core/) 负责 OAuth、账号调度、协议转换、上游调用和 SQLite 统计。
@@ -343,9 +343,9 @@ open "$(cat "${TMPDIR:-/tmp}/BuddyGateway.build-$(id -u)/last-build.path")"
 ./scripts/release.sh --publish    # 正式发布
 ```
 
-`--dry-run` 会在新建的隔离临时目录（`$TMPDIR/BuddyGateway-dryrun.*`）里完成测试、构建、打包与全部校验，结束后自动删除；即使设置了 `BUDDY_RELEASE_DIR` 也会被忽略并提示。它不会替换正式 App、不写正式数据、不改正式发布目录、不推送、不建标签或改动 GitHub。
+`--dry-run` 会在新建的隔离临时目录（`$TMPDIR/BuddyGateway-dryrun.*`）里完成测试、构建、打包与全部校验，结束后自动删除；`swift test` 使用隔离临时目录中的 `--scratch-path`/`--cache-path` 等缓存路径，脚本全程禁用 `__pycache__` 写入（`PYTHONDONTWRITEBYTECODE=1`），并在测试前后对比源码目录快照（含忽略文件，仅排除 `.git`），一旦发现源码目录被写入就报错退出。即使设置了 `BUDDY_RELEASE_DIR` 也会被忽略并提示。它不会替换正式 App、不写正式数据、不改正式发布目录、不推送、不建标签或改动 GitHub。
 
-`--publish` 会依次：校验工作区干净且 `origin/main` 是 HEAD 祖先（即本地可以领先于远端，发布提交由脚本推送）；运行 Go（`-race`、`vet`）与 Swift 测试；由 `scripts/build-app.sh --build-only` 从当前 HEAD **重新构建**唯一一份产物，并核验构建报告/App 的提交、版本、指纹与本工作区一致（禁止复用外部 `BUDDY_APP`）；打包 DMG/ZIP/SHA256SUMS 并校验一致性、签名与隐私；用**同一份**构建安装/更新本机 App、恢复升级前运行状态并复核；确认 HEAD 与工作区未变后创建并推送 `v<版本>` 标签、推送 `main`；Release 标题与正文由 `VERSION` 和 `CHANGELOG.md` 对应版本条目生成（不写死版本号）；创建草稿后核对目标提交、标题、三附件均为 `uploaded` 且大小与 SHA-256 摘要一致；再公开为 Latest 稳定版（非预发布）；公开后重新通过下载地址获取三个附件并逐字节校验。
+`--publish` 会依次：校验工作区干净且 `origin/main` 是 HEAD 祖先（即本地可以领先于远端，发布提交由脚本推送）；运行 Go（`-race`、`vet`）与 Swift 测试；由 `scripts/build-app.sh --build-only` 从当前 HEAD **重新构建**唯一一份产物，并核验构建报告/App 的提交、版本、指纹与本工作区一致（禁止复用外部 `BUDDY_APP`）；打包 DMG/ZIP/SHA256SUMS 并校验一致性、签名与隐私；隔离内核冒烟测试；在调用安装器之前再次执行安装前终检（核对 `HEAD == PUBLISH_COMMIT`、工作区干净、源码目录含忽略文件的快照未变、构建报告与源码指纹一致）；通过后才用**同一份**构建安装/更新本机 App、恢复升级前运行状态并复核；安装后再次确认 HEAD、工作区与源码快照未变后才创建并推送 `v<版本>` 标签、推送 `main`；Release 标题与正文由 `VERSION` 和 `CHANGELOG.md` 对应版本条目生成（不写死版本号）；创建草稿后核对目标提交、标题、三附件均为 `uploaded` 且大小与 SHA-256 摘要一致；再公开为 Latest 稳定版（非预发布）；公开后重新通过下载地址获取三个附件并逐字节校验。
 
 失败后继续：若安装/推送之前失败，修复后重新运行 `--publish`；如果标签已推送但草稿创建或附件上传失败，用 `gh release view v<版本> -R hdc-hub/BuddyGateway` 查看草稿，按提示补传附件，核对附件大小/摘要后执行 `gh release edit v<版本> -R hdc-hub/BuddyGateway --draft=false --latest=true --prerelease=false`。已公开的版本不得用另一套二进制覆盖，发现问题先记录现状再另发新版本。
 

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Never write __pycache__/*.pyc into the source tree during release tasks.
+export PYTHONDONTWRITEBYTECODE=1
+
 # =============================================================================
 # 从指定的已签名 App 生成发布包：
 #   BuddyGateway-v<VER>-macOS-arm64.dmg

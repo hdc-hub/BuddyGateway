@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Never write __pycache__/*.pyc into the source tree during release tasks.
+export PYTHONDONTWRITEBYTECODE=1
+
 # =============================================================================
 # BuddyGateway 发布编排
 #
@@ -73,16 +76,47 @@ if [[ "$MODE" == "dry-run" ]]; then
   RELEASE_DIR="$DRY_RELEASE_DIR"
   BUILD_DIR="$DRY_BUILD_DIR"
   BUILD_APP_OUT="$DRY_ROOT/appout"
-  cleanup_dryrun() {
-    local rc=$?
-    if [[ -n "${DRY_ROOT:-}" && -d "$DRY_ROOT" ]]; then rm -rf "$DRY_ROOT"; fi
-    exit $rc
-  }
-  trap cleanup_dryrun EXIT
 else
   RELEASE_DIR="${BUDDY_RELEASE_DIR:-$HOME/Downloads/BuddyGateway-Releases/${VERSION}}"
   BUILD_APP_OUT="$APP_OUT_DIR"
 fi
+
+# Swift test scratch/cache/config/security dirs must stay outside the source tree
+# (swift test without --scratch-path writes macos/.build). Remove them on exit.
+SWIFT_TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/BuddyGateway-swifttest.XXXXXX")"
+SWIFT_TEST_SCRATCH="$SWIFT_TEST_TMP/scratch"
+mkdir -p "$SWIFT_TEST_SCRATCH" "$SWIFT_TEST_TMP/cache" "$SWIFT_TEST_TMP/config" "$SWIFT_TEST_TMP/security"
+cleanup_all() {
+  local rc=$?
+  if [[ -n "${SWIFT_TEST_TMP:-}" && -d "$SWIFT_TEST_TMP" ]]; then rm -rf "$SWIFT_TEST_TMP"; fi
+  if [[ -n "${DRY_ROOT:-}" && -d "$DRY_ROOT" ]]; then rm -rf "$DRY_ROOT"; fi
+  exit $rc
+}
+trap cleanup_all EXIT
+
+# Fingerprint of every file/dir entry under the source tree (excluding only .git,
+# which git fetch/status legitimately touch). Includes ignored files such as
+# macos/.build, .DS_Store and __pycache__.
+tree_snapshot() {
+  python3 -B - "$ROOT" <<'SNAP_PY'
+import hashlib, os, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+items = []
+for base, dirs, files in os.walk(root):
+    rel_base = Path(base).relative_to(root)
+    dirs[:] = [d for d in dirs if not (rel_base == Path('.') and d == '.git')]
+    for d in dirs:
+        rel = str(rel_base / d)
+        items.append((rel, 'dir'))
+    for f in files:
+        p = Path(base) / f
+        st = p.lstat()
+        items.append((str(rel_base / f), f'{st.st_size}:{st.st_mtime_ns}:{int(p.is_symlink())}'))
+items.sort()
+print(hashlib.sha256(repr(items).encode()).hexdigest())
+SNAP_PY
+}
 
 # Check overlap of the chosen release dir against source, cache, formal app,
 # data directory and the App bundle before creating or deleting anything.
@@ -141,11 +175,18 @@ else
   fi
 fi
 PUBLISH_COMMIT="$(git rev-parse HEAD)"
+# Snapshot AFTER Phase 1 (git fetch may touch .git). Everything else in ROOT,
+# tracked or ignored, must remain identical through build/package/smoke.
+SOURCE_SNAPSHOT_BEFORE="$(tree_snapshot)"
 
 # --- Phase 2: tests ---
 say "2/7 Go tests, race detector, vet and Swift tests"
 ( cd "$ROOT/core" && go test -race -count=1 ./... && go vet ./... ) || die "Go 测试或静态检查失败"
-( cd "$ROOT/macos" && swift test ) || die "Swift 单元测试失败"
+( cd "$ROOT/macos" && swift test \
+    --scratch-path "$SWIFT_TEST_SCRATCH" \
+    --cache-path "$SWIFT_TEST_TMP/cache" \
+    --config-path "$SWIFT_TEST_TMP/config" \
+    --security-path "$SWIFT_TEST_TMP/security" ) || die "Swift 单元测试失败"
 
 # --- Phase 3: one fresh build from current HEAD ---
 say "3/7 Building signed app (single source: VERSION=${VERSION})"
@@ -216,8 +257,14 @@ with tempfile.TemporaryDirectory(prefix="BuddyGateway-smoke-", dir="/private/tmp
         if p.returncode not in (0, -15): sys.exit(f"内核退出码异常：{p.returncode}")
 PY
 
+SOURCE_SNAPSHOT_AFTER_SMOKE="$(tree_snapshot)"
+if [[ "$SOURCE_SNAPSHOT_BEFORE" != "$SOURCE_SNAPSHOT_AFTER_SMOKE" ]]; then
+  die "源码目录文件（含忽略文件/缓存）在测试/构建/打包过程中发生变化，拒绝继续"
+fi
+
 if [[ "$MODE" == "dry-run" ]]; then
-  say "dry-run complete — formal app, data, release dir, git remote and GitHub untouched"
+  say "dry-run complete — formal app, data, release dir, source tree (incl. ignored files), git remote and GitHub untouched"
+  echo "SOURCE_TREE_SNAPSHOT_MATCH=1"
   echo "DRY_RUN_OK version=${VERSION} commit=${PUBLISH_COMMIT} build=$(python3 -c 'import json;print(json.load(open("'"$REPORT_JSON"'"))["build"])')"
   echo "隔离构建产物：$SRC_APP"
   echo "隔离验证包：${RELEASE_DIR}（随临时目录自动清理）"
@@ -225,7 +272,25 @@ if [[ "$MODE" == "dry-run" ]]; then
 fi
 
 # ============================ PUBLISH MODE ============================
-# The build above was produced from the clean committed HEAD required in phase 1.
+# Final source check AFTER packaging and smoke tests, immediately BEFORE the
+# installer is invoked. If HEAD moved or any source file (tracked, untracked or
+# ignored) changed since the build, refuse to install the stale build.
+say "6/7 Pre-install final source verification (before install-app.py)"
+cd "$ROOT"
+CURRENT_HEAD="$(git rev-parse HEAD)"
+if [[ "$CURRENT_HEAD" != "$PUBLISH_COMMIT" ]]; then
+  die "安装前 HEAD 已变化（期望 ${PUBLISH_COMMIT}，当前 ${CURRENT_HEAD}）：拒绝用旧提交构建替换本机 App"
+fi
+if [[ -n "$(git status --porcelain)" ]]; then
+  die "安装前工作区出现未提交或未跟踪改动：拒绝安装"
+fi
+CURRENT_SNAPSHOT="$(tree_snapshot)"
+if [[ "$CURRENT_SNAPSHOT" != "$SOURCE_SNAPSHOT_BEFORE" ]]; then
+  die "安装前源码目录快照（含忽略文件）与构建前不一致：拒绝安装"
+fi
+python3 "$ROOT/scripts/lib/build_inputs.py" check "$REPORT_JSON" "$SRC_APP" "$VERSION" --commit "$PUBLISH_COMMIT" \
+  || die "安装前构建报告/App/源码指纹复核失败：拒绝安装"
+
 say "6/7 Installing the exact built app to ${TARGET_APP} and restoring state"
 BUDDY_BUILD_DIR="$BUILD_DIR" BUDDY_GATEWAY_DATA_DIR="${BUDDY_GATEWAY_DATA_DIR:-}" python3 "$ROOT/scripts/install-app.py" "$SRC_APP" "$TARGET_APP" || die "本机安装失败，未推送或发布"
 python3 "$ROOT/scripts/verify-release.py" --app "$SRC_APP" --release-dir "$RELEASE_DIR" --installed "$TARGET_APP" --quiet || die "安装后的一致性复核失败"
@@ -237,6 +302,7 @@ fi
 # Re-check HEAD and clean tree before creating tag/pushing.
 cd "$ROOT"
 [[ "$(git rev-parse HEAD)" == "$PUBLISH_COMMIT" && -z "$(git status --porcelain)" ]] || die "安装后源码提交或工作区发生变化，停止推送与发布"
+[[ "$(tree_snapshot)" == "$SOURCE_SNAPSHOT_BEFORE" ]] || die "安装后源码目录快照（含忽略文件）发生变化，停止推送与发布"
 
 say "7/7 Pushing commit/tag and creating GitHub Release ${TAG}"
 git tag -a "$TAG" -m "BuddyGateway ${TAG}"
