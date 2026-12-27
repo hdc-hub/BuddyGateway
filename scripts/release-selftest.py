@@ -266,42 +266,52 @@ def test_dryrun_failure_does_not_touch_outputs() -> None:
 
 
 def test_dryrun_rejects_cache_writes_to_source_tree() -> None:
-    """If a build/test step writes into macos/.build or __pycache__ inside the
-    source tree during dry-run, tree_snapshot must catch it and abort."""
     print("[B3] dry-run rejects Swift/build cache writes into the source tree (macos/.build)", flush=True)
     with tempfile.TemporaryDirectory(prefix="bg-rdrycache-", dir="/private/tmp") as tmp:
         tmp = Path(tmp)
-        rel = tmp / "rel"; rel.mkdir()
         repo = tmp / "repo"; copy_worktree(repo)
-        # Make stub swift test write into macos/.build inside the source tree.
-        stub_bin = tmp / "bin"; stub_bin.mkdir()
-        fake_swift = stub_bin / "swift"
-        # Find the real swift binary before prepending stub_bin to PATH.
-        real_swift = sp.check_output(["xcrun", "-f", "swift"], text=True).strip()
-        fake_swift.write_text(
-            "#!/bin/sh\n"
-            'if [ "$1" = "test" ]; then\n'
-            f"  mkdir -p '{repo}/macos/.build'\n"
-            f"  echo dirty > '{repo}/macos/.build/polluted'\n"
-            "  exit 0\n"
-            "fi\n"
-            f"exec '{real_swift}' \"$@\"\n"
-        )
-        fake_swift.chmod(0o755)
-        fake_go = stub_bin / "go"
-        fake_go.write_text("#!/bin/sh\nexit 0\n")
-        fake_go.chmod(0o755)
+        rel = tmp / "rel"; rel.mkdir()
+        _copy_release_dir_marker(rel)
+
+        stub_build = "#!/usr/bin/env bash\nset -euo pipefail\nexport PYTHONDONTWRITEBYTECODE=1\nROOT=\"$(cd \"$(dirname \"$0\")/..\" && pwd)\"\nVERSION=\"$(tr -d '[:space:]' < \"$ROOT/VERSION\")\"\nBUILD_DIR=\"$BUDDY_BUILD_DIR\"\nAPP=\"$BUILD_DIR/BuddyGateway.app\"\nmkdir -p \"$APP/Contents/MacOS\" \"$APP/Contents/Resources\"\nCOMMIT=\"$(git -C \"$ROOT\" rev-parse HEAD)\"\nFP=\"$(python3 -B \"$ROOT/scripts/lib/fingerprint.py\" --fingerprint)\"\nREV=\"$(git -C \"$ROOT\" rev-parse --short HEAD) \u00b7 ${FP}\"\npython3 -B - \"$APP\" \"$VERSION\" \"$REV\" <<'PL'\nimport plistlib, sys\nfrom pathlib import Path\napp, ver, rev = sys.argv[1:4]\nplistlib.dump({\"CFBundleName\": \"BuddyGateway\", \"CFBundleIdentifier\": \"com.hdc.buddygateway\",\n               \"CFBundleShortVersionString\": ver, \"CFBundleVersion\": \"20270101000002\",\n               \"SourceRevision\": rev, \"BuildTime\": \"2027-01-01 08:00 UTC\", \"LSMinimumSystemVersion\": \"14.0\"},\n              open(Path(app)/\"Contents/Info.plist\", \"wb\"))\nPL\npython3 -B - \"$BUILD_DIR/build-report.json\" \"$VERSION\" \"$COMMIT\" \"$REV\" \"$FP\" <<'PYR'\nimport json, sys\nfrom pathlib import Path\nout, ver, commit, rev, fp = sys.argv[1:6]\nPath(out).write_text(json.dumps({\"version\": ver, \"build\": \"20270101000002\", \"sourceRevision\": rev,\n                                \"commit\": commit, \"dirty\": False, \"fingerprint\": fp}))\nPYR\nprintf '#!/usr/bin/env python3\\n' > \"$APP/Contents/Resources/buddy-core\"\ncat \"$MOCK_CORE_SRC\" >> \"$APP/Contents/Resources/buddy-core\"\nchmod +x \"$APP/Contents/Resources/buddy-core\"\necho \"$APP\" > \"$BUILD_DIR/last-build.path\"\n"
+
+        stub_pkg = "\n".join([
+            "#!/usr/bin/env bash", "set -euo pipefail",
+            f'mkdir -p "{repo}/macos/.build"',
+            f'echo polluted > "{repo}/macos/.build/polluted"',
+            'OUT="$BUDDY_RELEASE_DIR"', 'mkdir -p "$OUT"',
+            'VER="$(cat VERSION | tr -d "[:space:]")"',
+            'echo dmg > "$OUT/BuddyGateway-v${VER}-macOS-arm64.dmg"',
+            'echo zip > "$OUT/BuddyGateway-v${VER}-macOS-arm64.zip"',
+            '(cd "$OUT" && shasum -a 256 *.dmg *.zip > SHA256SUMS.txt)',
+        ]) + "\n"
+
+        stub_verify = "\n".join([
+            "#!/usr/bin/env python3", "import sys", "from pathlib import Path",
+            'rel = sys.argv[sys.argv.index("--release-dir") + 1]',
+            'Path(rel, "verify-report.json").write_text(' + repr(json.dumps({"ok": True, "problems": []})) + ')',
+        ]) + "\n"
+
+        for name, body in (("build-app.sh", stub_build), ("package-release.sh", stub_pkg), ("verify-release.py", stub_verify)):
+            script_path = repo / "scripts" / name
+            script_path.write_text(body)
+            script_path.chmod(0o755)
+
+        core_src = tmp / "mock_core.py"; core_src.write_text(MOCK_BUDDY_CORE)
+        commit_fixture(repo, "fixture: clean dry-run stubs")
+        assert run_git(repo, "status", "--porcelain") == ""
+
         r = sp.run(["bash", str(repo / "scripts" / "release.sh"), "--dry-run"],
                    capture_output=True, text=True,
-                   env={**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}",
+                   env={**os.environ, "MOCK_CORE_SRC": str(core_src),
                         "BUDDY_RELEASE_DIR": str(rel), "BUDDY_APP_OUT": str(tmp / "appout")},
-                   timeout=300)
+                   timeout=180)
+        combined = r.stdout + r.stderr
         assert r.returncode != 0, "dry-run accepted pollution of macos/.build"
-        assert (repo / "macos" / ".build" / "polluted").exists()
-        assert "源码目录文件" in (r.stdout + r.stderr), (r.stdout + r.stderr)[-800:]
+        assert (repo / "macos" / ".build" / "polluted").exists(), "fixture did not write pollution"
+        assert "源码目录文件（含忽略文件/缓存）在测试/构建/打包过程中发生变化" in combined, combined[-1200:]
         assert "DRY_RUN_OK" not in r.stdout
-    print("  cache write into macos/.build detected and dry-run rejected: OK", flush=True)
-
+    print("  cache write into macos/.build caught by source snapshot guard and dry-run rejected: OK", flush=True)
 
 def test_build_locking() -> None:
     print("[C] Build report is locked to current HEAD + clean tree + fingerprint", flush=True)
