@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import BuddyGatewayPaths
 
 // MARK: - Client Setup View
 
@@ -373,11 +374,128 @@ struct SettingsView: View {
                         }
                     }
                 }
+
+                DataStorageCard()
             }
             .padding(20)
         }
         .background(BGTheme.canvas)
         .onAppear { portText = "\(cfg.port)" }
         .onChange(of: cfg.port) { _, nv in portText = "\(nv)" }
+    }
+}
+
+// MARK: - Data & storage (settings section)
+
+private struct DataStorageCard: View {
+    @EnvironmentObject var state: AppState
+    @State private var pathCopied = false
+
+    private var resolution: DataDirectoryResolution { AppPaths.resolution }
+    private var modeText: String { resolution.mode.displayName }
+    private var fullPath: String { resolution.path }
+
+    var body: some View {
+        BGCard(padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("数据与存储")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(BGTheme.textPrimary)
+
+                HStack(alignment: .top, spacing: 10) {
+                    Text("运行模式")
+                        .font(.system(size: 13))
+                        .frame(width: 96, alignment: .leading)
+                    BGBadge(text: modeText, tone: modeTone)
+                    Spacer()
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 10) {
+                        Text("数据目录")
+                            .font(.system(size: 13))
+                            .frame(width: 96, alignment: .leading)
+                        Text(fullPath)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(BGTheme.textPrimary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    HStack(spacing: 8) {
+                        Spacer().frame(width: 96)
+                        Button {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: fullPath)])
+                        } label: {
+                            Label("在 Finder 中打开", systemImage: "folder")
+                        }
+                        .buttonStyle(BGButtonStyle(variant: .outline, size: .sm))
+                        .help("在 Finder 中显示数据目录")
+
+                        Button {
+                            let pb = NSPasteboard.general
+                            pb.clearContents()
+                            pb.setString(fullPath, forType: .string)
+                            pathCopied = true
+                            state.flashBanner("已复制数据目录路径", isError: false)
+                        } label: {
+                            Label(pathCopied ? "已复制" : "复制路径", systemImage: pathCopied ? "checkmark" : "doc.on.doc")
+                        }
+                        .buttonStyle(BGButtonStyle(variant: .outline, size: .sm))
+                        Spacer()
+                    }
+                }
+
+                if let err = resolution.error {
+                    errorBlock(err, icon: "exclamationmark.triangle.fill")
+                }
+                if let notice = resolution.legacyNotice {
+                    errorBlock(notice, icon: "clock.arrow.circlepath")
+                }
+                if let notice = resolution.otherDataNotice {
+                    errorBlock(notice, icon: "info.circle")
+                }
+
+                Text(modeHelp)
+                    .font(.system(size: 11))
+                    .foregroundStyle(BGTheme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var modeTone: BGBadgeTone {
+        switch resolution.mode {
+        case .portable: return .success
+        case .standard: return .primary
+        case .custom: return .warning
+        }
+    }
+
+    private var modeHelp: String {
+        switch resolution.mode {
+        case .portable:
+            return "便携模式：数据保存在 App 同级的 BuddyGatewayData 文件夹。退出后可把 App 和数据文件夹一起移动到其他位置（例如 U 盘或其他 Mac 的普通可写目录）。App 位于「应用程序」目录或只读位置时不会使用便携模式。"
+        case .standard:
+            return "标准模式：App 位于「应用程序」目录、只读位置或隔离运行环境，数据保存在当前用户的 Application Support/BuddyGateway。每个 macOS 用户各自使用自己的标准数据目录，互不影响。"
+        case .custom:
+            return "自定义模式：由环境变量 BUDDY_GATEWAY_DATA_DIR 指定数据目录，优先级最高。请确保启动 App 时保持同样的环境变量，否则会回到自动识别的目录。"
+        }
+    }
+
+    private func errorBlock(_ text: String, icon: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: icon)
+                .foregroundStyle(BGTheme.warning)
+            Text(text)
+                .font(.system(size: 11.5))
+                .foregroundStyle(BGTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(BGTheme.warning.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }

@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import BuddyGatewayPaths
 
 enum SidebarItem: String, CaseIterable, Identifiable {
     case overview = "概览"
@@ -41,25 +42,20 @@ enum ThemePreference: String, CaseIterable, Identifiable, Codable {
 }
 
 enum AppPaths {
-    /// Runtime data lives next to the .app bundle, so the app and its data can be
-    /// moved together. Nothing here references the source tree.
-    /// Override with BUDDY_GATEWAY_DATA_DIR when a fixed location is preferred.
-    static let dataDir: String = resolveDataDir()
+    /// Single source of truth for runtime directory selection. The rules live
+    /// in the testable BuddyGatewayPaths library; UI preference storage, core
+    /// launch arguments, SQLite and the admin socket all use this value.
+    static let resolution: DataDirectoryResolution = DataDirectoryResolver.resolve(
+        appBundleURL: Bundle.main.bundleURL,
+        environment: ProcessInfo.processInfo.environment,
+        fileManager: .default
+    )
 
-    private static func resolveDataDir() -> String {
-        let env = ProcessInfo.processInfo.environment["BUDDY_GATEWAY_DATA_DIR"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !env.isEmpty { return env }
-
-        let bundleParent = Bundle.main.bundleURL.deletingLastPathComponent()
-        if FileManager.default.isWritableFile(atPath: bundleParent.path) {
-            return bundleParent.appendingPathComponent("BuddyGatewayData").path
-        }
-
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
-        return base.appendingPathComponent("BuddyGateway").path
-    }
+    static var dataDir: String { resolution.path }
+    static var mode: DataDirectoryResolution.Mode { resolution.mode }
+    static var dataDirError: String? { resolution.error }
+    static var legacyNotice: String? { resolution.legacyNotice }
+    static var otherDataNotice: String? { resolution.otherDataNotice }
 }
 
 final class CoreProcessManager {
@@ -110,7 +106,16 @@ final class CoreProcessManager {
             diagnostic?("未找到可执行内核，请检查应用包。")
             return
         }
-        try? FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
+        if let err = AppPaths.dataDirError {
+            diagnostic?(err)
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
+        } catch {
+            diagnostic?("无法创建数据目录（\(error.localizedDescription)：\(dataDir)）。已停止写入，不会改用其他目录。")
+            return
+        }
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: bin)
@@ -168,8 +173,15 @@ enum UIPrefsManager {
     }
 
     static func save(_ prefs: UIPrefs) {
+        // Never write into an unavailable data directory: show the resolver
+        // error in the UI instead of silently creating another directory.
+        guard AppPaths.dataDirError == nil else { return }
+        let dir = prefURL.deletingLastPathComponent()
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        guard FileManager.default.fileExists(atPath: dir.path) else { return }
         if let data = try? JSONEncoder().encode(prefs) {
-            try? FileManager.default.createDirectory(at: prefURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: prefURL, options: .atomic)
         }
     }
@@ -276,7 +288,9 @@ final class AppState: ObservableObject {
         self.socketPath = (appSupport as NSString).appendingPathComponent("admin.sock")
         self.ipc = UnixSocketClient(socketPath: socketPath)
         self.coreManager = CoreProcessManager(dataDir: appSupport, socketPath: socketPath)
-        let prefs = UIPrefsManager.load()
+        // Only read persisted prefs when the directory is usable.
+        let prefs = AppPaths.dataDirError == nil ? UIPrefsManager.load()
+            : UIPrefs(theme: .system, sidebarCollapsed: false)
         self.theme = prefs.theme
         self.sidebarCollapsed = prefs.sidebarCollapsed
     }
@@ -287,8 +301,17 @@ final class AppState: ObservableObject {
             self?.coreDiagnostic = message
             self?.coreConnected = false
         }
-        coreManager.startIfNeeded()
         applyTheme()
+        if let err = AppPaths.dataDirError {
+            // Stop before starting the core: never write to an inaccessible
+            // directory and never fall back to a new empty location.
+            coreDiagnostic = err
+            coreConnected = false
+            isInitialLoading = false
+            flashBanner(err, isError: true)
+            return
+        }
+        coreManager.startIfNeeded()
         startSlowLoadTimer()
         Task {
             // Brief retry loop while buddy-core opens the Unix socket.

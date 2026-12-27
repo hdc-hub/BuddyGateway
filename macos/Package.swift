@@ -7,12 +7,23 @@ let package = Package(
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "BuddyGateway", targets: ["BuddyGatewayApp"])
+        .executable(name: "BuddyGateway", targets: ["BuddyGatewayApp"]),
+        .library(name: "BuddyGatewayPaths", targets: ["BuddyGatewayPaths"]),
     ],
     targets: [
+        .target(
+            name: "BuddyGatewayPaths",
+            path: "Sources/BuddyGatewayPaths"
+        ),
         .executableTarget(
             name: "BuddyGatewayApp",
+            dependencies: ["BuddyGatewayPaths"],
             path: "Sources/BuddyGatewayApp"
-        )
+        ),
+        .testTarget(
+            name: "BuddyGatewayPathsTests",
+            dependencies: ["BuddyGatewayPaths"],
+            path: "Tests/BuddyGatewayPathsTests"
+        ),
     ]
 )

@@ -57,3 +57,8 @@ swiftpm-cache/
 .vscode/
 xcuserdata/
 *.xcuserstate
+
+# Python caches created by release tooling
+__pycache__/
+*.pyc
+.DS_Store

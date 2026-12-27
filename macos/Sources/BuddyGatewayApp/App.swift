@@ -172,6 +172,19 @@ struct MenuBarContentView: View {
         state.accounts.filter { $0.enabled && ($0.needsRelogin || $0.isExhausted) }
     }
 
+    /// Version/build summary shown in the menu-bar popover and About context.
+    private var aboutLine: String {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let version = info["CFBundleShortVersionString"] as? String ?? "开发版"
+        let build = info["CFBundleVersion"] as? String ?? "-"
+        let revision = (info["SourceRevision"] as? String) ?? ""
+        let date = info["BuildTime"] as? String ?? ""
+        var parts = ["BuddyGateway v\(version) · build \(build)"]
+        if !revision.isEmpty { parts.append(revision) }
+        if !date.isEmpty { parts.append(date) }
+        return parts.joined(separator: "\n")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -263,6 +276,12 @@ struct MenuBarContentView: View {
                 }
                 .buttonStyle(BGButtonStyle(variant: .ghost, size: .sm))
             }
+
+            Text(aboutLine)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(BGTheme.textTertiary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(14)
         .frame(width: 296)

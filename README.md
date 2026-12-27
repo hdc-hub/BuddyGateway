@@ -2,31 +2,49 @@
 
 **在 Mac 上用一个本地网关管理 WorkBuddy、WorkBuddy AI、QwenWork 和 QwenWork 国际。** 通过浏览器登录已有账号后，Claude Code、Codex CLI 和其他兼容客户端就能使用对应渠道的模型。每个渠道有独立的地址、API Key 和账号优先级，支持流式对话和本地用量统计。
 
-**v1.2.0** · Apple Silicon · macOS 14+ · SwiftUI + Go + SQLite · [MIT](LICENSE)
+**v1.2.0** · Apple Silicon（arm64）· macOS 14.0 及以上 · SwiftUI + Go + SQLite · [MIT](LICENSE)
 
-[快速开始](#快速开始) · [客户端接入](#客户端接入) · [多账号调度](#多账号调度) · [模型探测](#模型探测) · [用量统计](#用量统计) · [常见问题](#常见问题) · [开发与测试](#开发与测试)
+## 下载与安装
 
-**1.2.0 更新** 刷新失败时保留上次有效余额和模型目录，账号卡片会标明未更新的项目。重复登录保留启停状态、排序和已有备注，显式填写的新备注优先。概览新增上游推理次数、切换原因和每日积分净变动。
+| 下载项 | 说明 |
+| --- | --- |
+| [DMG 安装包（推荐）](https://github.com/hdc-hub/BuddyGateway/releases/download/v1.2.0/BuddyGateway-v1.2.0-macOS-arm64.dmg) | 标准安装：拖入「应用程序」文件夹，使用当前用户的标准数据目录 |
+| [ZIP 便携版](https://github.com/hdc-hub/BuddyGateway/releases/download/v1.2.0/BuddyGateway-v1.2.0-macOS-arm64.zip) | 解压后把 `BuddyGateway.app` 放在普通可写目录，数据保存在 App 同级 `BuddyGatewayData/` |
+| [SHA256SUMS.txt](https://github.com/hdc-hub/BuddyGateway/releases/download/v1.2.0/SHA256SUMS.txt) | 两个安装包的 SHA-256 校验值 |
+| [历史版本](https://github.com/hdc-hub/BuddyGateway/releases) | 所有 GitHub Releases |
 
-内核在一分钟内连续五次启动失败或退出后暂停自动重启。请查看概览的退出提示，检查数据目录和应用包后点「重新连接」。
+**普通用户只需要下载成品，不需要安装 Go、Xcode 或 Swift。** 系统要求：macOS 14.0 或更高版本，Apple Silicon（arm64）。
+
+### 首次运行说明
+
+本项目采用 **Ad-hoc 本地签名**，**尚未进行 Apple Developer ID 签名，也未通过 Apple 公证**。首次打开时 macOS 可能提示「无法验证开发者」或要求前往「系统设置 → 隐私与安全性」允许打开。请先确认下载来源，并用 SHA256 核对安装包：
+
+```bash
+shasum -a 256 -c SHA256SUMS.txt
+```
+
+核对一致后再参考 [Apple 官方：在 Mac 上安全打开应用](https://support.apple.com/zh-cn/102445) 的说明打开。**本项目未通过 Apple 官方认证**，不会要求你关闭系统安全保护，也不需要输入管理员密码安装。
+
+### 核对安装包内容
+
+DMG 挂载后只有一个 `BuddyGateway.app` 和一个指向 `/Applications` 的 `Applications` 链接（以及 Finder 布局用的隐藏背景图）。ZIP 解压后顶层只有 `BuddyGateway.app`。两个安装包都不包含账号、API Key、配置或调用记录。
+
+## 功能与四渠道
+
+- **四个独立渠道**：WorkBuddy（国内站 workbuddy.cn）、WorkBuddy AI（国际站 workbuddy.ai / codebuddy.ai）、QwenWork（国内站 qwenwork.cn）、QwenWork 国际（国际站 qwenwork.ai）。账号、API Key、模型目录、调度策略都按渠道独立保存。
+- **账号管理**：浏览器 OAuth 或设备授权登录添加账号、启用/停用、拖动或右键调整调度顺序、设置顺序消耗/均衡轮询/手动优先。
+- **模型目录**：WorkBuddy 系列从官方目录接口读取；QwenWork 两站在账号同步时用签名接口实时读取当前账号可见档位；支持快速/完整一键探测和单模型测试。
+- **协议兼容**：OpenAI Chat Completions、OpenAI Responses、Anthropic Messages，支持流式输出；WorkBuddy 两站另支持生图、搜索和网页抓取。
+- **本地统计**：按模型/渠道/账号汇总 Token、请求数、成功率、缓存命中、首字耗时；调用详情保留协议、路径、错误摘要、切换原因、上游推理次数；账号每日积分净变动。
+- **两种运行模式**：标准模式（Applications 安装）与便携模式（App 同目录数据）；目录规则见下文「两种运行模式」。
 
 ## 快速开始
 
-### 1. 构建并启动
+> 已经下载安装成品？直接从「添加账号」开始。以下三步适用于普通用户；需要自己编译源码时见文末「源码构建」。
 
-准备好 Git、Python 3.9+、Go 1.26 或更高版本，以及包含 Swift 5.9+ 和 macOS 14+ SDK 的 Xcode 工具链。构建脚本会编译 Go 内核和 SwiftUI 应用，链接系统 SQLite，完成本地签名和校验。
+### 1. 启动应用
 
-在终端中执行以下命令。示例将 App 放在仓库的同级目录，方便独立更新和备份。
-
-```bash
-git clone https://github.com/hdc-hub/BuddyGateway.git
-cd BuddyGateway
-export BUDDY_APP_OUT="$(dirname "$PWD")/BuddyGateway-Run"
-./scripts/build-app.sh
-open "$BUDDY_APP_OUT/BuddyGateway.app"
-```
-
-已有安装时，请将 `BUDDY_APP_OUT` 指向原 App **所在的目录**。如果已安装并运行当前版本，可直接从下一步开始。
+把 `BuddyGateway.app` 拖入「应用程序」后从启动台打开（或把 ZIP 解压到普通可写目录后双击）。菜单栏出现图标，主窗口打开即表示启动完成；代理默认监听 `127.0.0.1:8787`。
 
 ### 2. 添加账号
 
@@ -61,6 +79,32 @@ export BUDDY_BASE_URL="http://127.0.0.1:8787/workbuddy-ai/v1"
 ```
 
 返回结果中的 `data` 列出该渠道的模型。若列表为空，先到渠道页刷新账号并检查登录状态。要一起查看暂不可用的模型，可查询 `/models?only_available=0`。
+
+## 两种运行模式
+
+启动时按以下顺序识别运行目录（符号链接、子目录、空格和中文路径均按真实路径规范化后判断，不做字符串前缀匹配）：
+
+| 顺序 | 条件 | 模式 | 数据目录 |
+| --- | --- | --- | --- |
+| 1 | 环境变量 `BUDDY_GATEWAY_DATA_DIR` 非空 | 自定义模式 | 指定目录（原样使用） |
+| 2 | App 位于 `/Applications` 或 `~/Applications`（含子目录） | 标准模式 | `~/Library/Application Support/BuddyGateway/` |
+| 3 | 从 DMG、只读位置或 App Translocation（隔离）运行 | 标准模式 | `~/Library/Application Support/BuddyGateway/` |
+| 4 | 普通可写目录且同级已有 `BuddyGatewayData/` | 便携模式 | 同级 `BuddyGatewayData/` |
+| 5 | 普通可写目录首次启动 | 便携模式 | 自动创建同级 `BuddyGatewayData/` |
+| 6 | 其他情况 | 标准模式 | `~/Library/Application Support/BuddyGateway/` |
+
+- 每个 macOS 用户各有自己的 `~/Library/Application Support/BuddyGateway/`，互不影响。
+- 便携模式可整体移动：退出 App 后把 `BuddyGateway.app` 与 `BuddyGatewayData/` 一起移动到另一普通可写目录（如同一个 U 盘），双击即可继续使用。
+- **不会覆盖、合并或删除**已有数据：如果标准和便携数据同时存在，按上面规则使用其中一个，另一个原样保留；如果 App 位于 Applications 且旁边有旧版遗留的 `BuddyGatewayData/`，设置页「数据与存储」会显示旧路径、目标路径和安全迁移步骤。
+- 明确指定或选中的已有数据目录不可读写时，App 会显示原因和路径并停止写入、不启动内核，**不会**静默切换到空目录。
+- 在 **设置 → 数据与存储** 中可查看当前模式、完整数据路径，并提供「在 Finder 中打开」「复制路径」。本版本不提供一键切换模式或自动迁移数据。
+
+````text
+Data & storage example (Settings)
+运行模式    便携模式
+数据目录    /path/to/BuddyGatewayData/
+           [在 Finder 中打开]  [复制路径]
+````
 
 ## 客户端接入
 
@@ -212,17 +256,18 @@ QwenWork（国内）和 QwenWork 国际在账号同步时，都会用 Cosy 签�
 
 ## 数据与升级
 
-默认情况下，运行数据位于 App 旁边的 `BuddyGatewayData/`。如果 App 所在目录不可写，则使用 `~/Library/Application Support/BuddyGateway/`。启动前设置 `BUDDY_GATEWAY_DATA_DIR` 可以指定其他数据目录。
+运行数据的位置由「两种运行模式」的路径规则决定：大多数源码运行或 ZIP 便携运行使用 App 旁边的 `BuddyGatewayData/`；安装在 Applications、从 DMG/只读卷或隔离环境启动时使用 `~/Library/Application Support/BuddyGateway/`。启动前设置 `BUDDY_GATEWAY_DATA_DIR` 可以指定自定义目录。
 
 ```text
-BuddyGateway-Run/
+BuddyGateway-Run/                    # 便携模式；标准模式数据位于 Application Support/BuddyGateway
 ├── BuddyGateway.app
 └── BuddyGatewayData/
     ├── accounts.json       登录凭据和模型目录
     ├── config.json         端口、渠道 Key 和调度设置
     ├── model-status.json   模型探测结果
+    ├── ui-prefs.json       外观主题与侧边栏状态
     ├── usage.db            调用明细、汇总和余额快照
-    └── admin.sock          运行中的本机管理接口
+    └── admin.sock          运行中的本机管理接口（仅运行时存在）
 ```
 
 - **升级** 将输出目录指向原应用所在目录。脚本先在独立临时目录用空账号检查新内核，再临时保留旧应用并替换。运行中的应用会退出并重新启动，通过签名、文件比对和内核检查后自动清理旧应用。原先关闭的应用保持关闭。验证失败时自动恢复旧版，恢复失败时会输出保留路径。
@@ -244,20 +289,71 @@ BuddyGateway-Run/
 | 返回 403 / 11158 | 检查账号套餐和模型权限，换用当前账号可用的模型 |
 | 返回 429 / 503 | 查看账号是否处于冷却、停用或额度不足状态，避免连续重试 |
 | 返回 `unsupported_feature` | 检查所选渠道是否支持该接口，QwenWork 和 QwenWork 国际的图片、搜索、网页抓取请求都会返回此错误 |
-| 升级后看不到账号 | 检查新旧 App 使用的数据目录是否一致，尤其是移到其他目录或改用环境变量后 |
+| 升级后看不到账号 | 检查新旧 App 使用的数据目录是否一致，尤其是移到其他目录或改用环境变量后。查看 **设置 → 数据与存储** 可确认当前模式与完整路径 |
+| 首次打开提示「无法验证开发者」 | 属正常现象：当前为 Ad-hoc 本地签名、未做 Developer ID 签名与 Apple 公证。请用 SHA256SUMS.txt 核对文件后，参考 README「首次运行说明」中的 Apple 官方指引打开 |
+| 想换电脑/移动便携版 | 退出 App 后把 `BuddyGateway.app` 和同级 `BuddyGatewayData/` 一起复制或移动到新位置的普通可写目录；不要只移动其中一个 |
 
-## 开发与测试
+## 源码构建
 
-- [Go 内核](core/) 负责 OAuth、账号调度、协议转换、上游调用和 SQLite 统计。
-- [SwiftUI 界面](macos/Sources/BuddyGatewayApp/) 通过本机 Unix Socket 与内核通信。
-- [构建脚本](scripts/build-app.sh) 支持 `BUDDY_APP_OUT` 指定输出目录、`BUDDY_BUILD_DIR` 指定编译缓存目录。两者必须位于源码之外且互不嵌套。未检测到现有运行目录时，默认输出到仓库同级的 `BuddyGateway-Run`。版本、源码指纹和构建时间可在设置中查看。
+需要 Git、Python 3.9+、Go 1.26+，以及包含 Swift 5.9+ 和 macOS 14+ SDK 的 Xcode 工具链。产品版本、App 元数据、安装包文件名和 Release 均读取仓库根目录的 `VERSION`；构建号使用 UTC 时间戳，源码指纹来自构建输入内容。
 
-在仓库根目录执行以下命令，分别检查内核和界面。
+```bash
+git clone https://github.com/hdc-hub/BuddyGateway.git
+cd BuddyGateway
+./scripts/build-app.sh --build-only   # 只构建，产物位于编译缓存目录，不替换本机 App
+./scripts/build-app.sh                # 构建并安装/更新本机 App（默认运行目录）
+open "$(cat "${TMPDIR:-/tmp}/BuddyGateway.build-$(id -u)/last-build.path")"
+```
+
+- `--build-only` 只执行 Go 内核 + SwiftUI Release 编译、打包、arm64 与签名校验，把 `BuddyGateway.app` 留在 `$BUDDY_BUILD_DIR/BuddyGateway.app`（路径写入 `$BUDDY_BUILD_DIR/last-build.path`），不触碰 `BUDDY_APP_OUT` 指定的运行目录，适合测试和打包。
+- 不带参数的 `./scripts/build-app.sh` 会构建**同一份**产物并用 `scripts/install-app.py` 替换本机 App。升级前自动做隔离内核冒烟测试；正在运行的旧版会退出并在新版健康检查通过后恢复运行，原本关闭的保持关闭；失败自动恢复旧版，成功后清理临时备份。
+- `scripts/package-release.sh` 从指定/上次构建的已签名 App 生成 DMG、ZIP 和 SHA256SUMS：`BUDDY_APP=/path/to/BuddyGateway.app BUDDY_RELEASE_DIR=~/Downloads/BuddyGateway-Releases/1.2.0 ./scripts/package-release.sh`（默认输出 `~/Downloads/BuddyGateway-Releases/<VERSION>/`）。
+- 目录变量：
+
+| 变量 | 含义 | 默认值 |
+| --- | --- | --- |
+| `BUDDY_APP_OUT` | 安装产物所在运行目录 | 检测到的 `APP` 运行目录，否则 `../BuddyGateway-Run` |
+| `BUDDY_BUILD_DIR` | 编译缓存与临时构建产物 | `$TMPDIR/BuddyGateway.build-<UID>` |
+| `BUDDY_RELEASE_DIR` | 本地交付文件（DMG/ZIP/SHA256SUMS）目录 | `~/Downloads/BuddyGateway-Releases/<VERSION>` |
+| `BUDDY_GATEWAY_DATA_DIR` | 运行时数据目录（App 与安装器都识别） | 按「两种运行模式」自动选择 |
+| `BUDDY_APP` | 直接指定已签名 App 供打包/校验（`package-release.sh`、`release.sh --dry-run`） | 上次构建或默认运行目录 |
+
+在仓库根目录执行以下命令，分别检查内核和界面，并用隔离环境自测安装/回滚逻辑（不会改动正式 App、数据或 GitHub）：
 
 ```bash
 (cd core && go test -race -count=1 ./... && go vet ./...)
-(cd macos && swift build -c release)
+(cd macos && swift test && swift build -c release)
+./scripts/build-app.sh --build-only
+./scripts/selftest.py
 ```
+
+- [Go 内核](core/) 负责 OAuth、账号调度、协议转换、上游调用和 SQLite 统计。
+- [SwiftUI 界面](macos/Sources/BuddyGatewayApp/) 通过本机 Unix Socket 与内核通信；数据目录规则在 [BuddyGatewayPaths](macos/Sources/BuddyGatewayPaths/) 库中并有单元测试。
+- [构建脚本](scripts/build-app.sh)、[安装器](scripts/install-app.py)、[打包](scripts/package-release.sh)、[发布编排](scripts/release.sh) 与 [一致性/隐私校验](scripts/verify-release.py) 相互独立，可单独使用。
+
+## 自动发布
+
+发布流程只允许在显式传入发布选项时修改正式环境和 GitHub；未知参数直接报错。
+
+```bash
+# 1. 准备版本：修改 VERSION（唯一版本来源）、README 与 CHANGELOG，提交到 main
+./scripts/release.sh --dry-run    # 完整本地预检（测试/构建/打包/签名/隐私/隔离内核），不替换正式版、不推送、不发布
+./scripts/release.sh --publish    # 正式发布
+```
+
+`--publish` 会依次：校验工作区干净且本地 `main` 与远端一致；运行 Go（`-race`、`vet`）与 Swift 测试；用 `VERSION` 做一次干净的 Release 构建并完成签名/arm64 检查；打包 DMG/ZIP/SHA256SUMS 并校验一致性、签名与隐私；用**同一份**构建安装/更新本机 App、恢复升级前运行状态并复核；然后创建 `v<版本>` 标签并推送 `main` 与标签，上传三个附件为草稿，核对附件与目标提交后公开为 Latest 稳定版（非预发布）。任一阻断失败都会停止后续上线步骤。
+
+失败后继续：若创建了提交或推送之前失败，修复后重新运行 `--publish`；如果标签已推送但草稿附件上传失败，用 `gh release view v<版本> -R hdc-hub/BuddyGateway` 查看草稿，按提示补传附件后执行 `gh release edit v<版本> -R hdc-hub/BuddyGateway --draft=false --latest=true --prerelease=false`。已公开的版本不得用另一套二进制覆盖，发现问题先记录现状再另发新版本。
+
+## 更新日志
+
+完整历史见 [CHANGELOG.md](CHANGELOG.md)。
+
+### 1.2.0 摘要
+
+- **新增** 千问国际站（QwenWork 国际）第四渠道与四渠道管理；标准与便携双安装模式及数据目录解析/设置展示；上游推理次数、切换原因、错误分类、账号每日积分净变动；DMG、ZIP 与 SHA256 打包；自动发布与回滚脚本。
+- **优化** 多账号调度与渠道隔离；模型目录实时读取与缓存；刷新并发去重和顺序保护；安装目录识别；升级后临时备份自动清理。
+- **修复** 刷新失败误报成功、重复登录重置启停/排序/备注、余额查询失败丢失快照、目录异常覆盖、流式错误处理、内核反复重启（连续 5 次失败后暂停自动重试）。
 
 <details>
 <summary>本机管理接口速查</summary>
