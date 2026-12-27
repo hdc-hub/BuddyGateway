@@ -48,6 +48,9 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	tools, enableSearch := anthropicToolsToChatTools(req.Tools)
 	effort := anthropicThinkingToEffort(req.Thinking)
 
+	if enableSearch && rejectQwenMediaSearch(w, r, "web search") {
+		return
+	}
 	sel, err := h.channelSelect(r.Context(), r, req.Model, false)
 	if err != nil {
 		st, _, aType := channelSelectFailure(err)
@@ -93,7 +96,7 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			st := httpStatusFromError(err)
 			recordLog(h.Logs, LogEntry{
 				Protocol: "anthropic", Method: r.Method, Path: r.URL.Path,
-				Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
+				Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID, DispatchTrace: *upReq.Trace, ErrorKind: errorKind(err),
 				FirstTokenMs: res.FirstTokenMs, PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens, CachedTokens: res.Usage.CachedTokens, UsageKnown: res.Usage.Reported,
 				Status: st, Stream: false, LatencyMs: time.Since(started).Milliseconds(), Error: err.Error(),
 			})
@@ -104,7 +107,7 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		stopReason := mapFinishToAnthropic(res.FinishReason, len(res.ToolCalls) > 0)
 		recordLog(h.Logs, LogEntry{
 			Protocol: "anthropic", Method: r.Method, Path: r.URL.Path,
-			Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
+			Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID, DispatchTrace: *upReq.Trace, ErrorKind: errorKind(err),
 			Status: http.StatusOK, Stream: false,
 			FirstTokenMs: res.FirstTokenMs, LatencyMs: time.Since(started).Milliseconds(),
 			PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens, CachedTokens: res.Usage.CachedTokens, UsageKnown: res.Usage.Reported,
@@ -221,7 +224,7 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		st := httpStatusFromError(err)
 		recordLog(h.Logs, LogEntry{
 			Protocol: "anthropic", Method: r.Method, Path: r.URL.Path,
-			Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
+			Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID, DispatchTrace: *upReq.Trace, ErrorKind: errorKind(err),
 			FirstTokenMs: res.FirstTokenMs, PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens, CachedTokens: res.Usage.CachedTokens, UsageKnown: res.Usage.Reported,
 			Status: st, Stream: true, LatencyMs: time.Since(started).Milliseconds(), Error: err.Error(),
 		})
@@ -269,7 +272,7 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 
 	recordLog(h.Logs, LogEntry{
 		Protocol: "anthropic", Method: r.Method, Path: r.URL.Path,
-		Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
+		Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID, DispatchTrace: *upReq.Trace, ErrorKind: errorKind(err),
 		Status: http.StatusOK, Stream: true,
 		FirstTokenMs: res.FirstTokenMs, LatencyMs: time.Since(started).Milliseconds(),
 		PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens, CachedTokens: res.Usage.CachedTokens, UsageKnown: res.Usage.Reported,

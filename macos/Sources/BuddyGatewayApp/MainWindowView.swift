@@ -153,6 +153,13 @@ struct MainWindowView: View {
                             statusDot: channelDotColor(state.qwenworkAccounts),
                             accent: BGTheme.channelColor("qwenwork")
                         )
+                        sidebarItemButton(
+                            .qwenworkIntl,
+                            badgeCount: state.status?.qwenworkIntlModels,
+                            badgeDanger: false,
+                            statusDot: channelDotColor(state.qwenworkIntlAccounts),
+                            accent: BGTheme.channelColor("qwenwork-intl")
+                        )
                     }
 
                     sidebarSection(title: "网关管理") {
@@ -335,6 +342,8 @@ struct MainWindowView: View {
                     ChannelView(product: "codebuddy")
                 case .qwenwork:
                     ChannelView(product: "qwenwork")
+                case .qwenworkIntl:
+                    ChannelView(product: "qwenwork-intl")
                 case .setup:
                     SetupView()
                 case .settings:

@@ -21,7 +21,7 @@ func (c *Client) FetchCredits(ctx context.Context, acc config.Account) config.Cr
 		snap.LastError = "missing token"
 		return snap
 	}
-	if config.NormalizeProduct(acc.Product) == config.ProductQwenWork {
+	if p := config.NormalizeProduct(acc.Product); p == config.ProductQwenWork || p == config.ProductQwenWorkIntl {
 		return c.FetchQwenCredits(ctx, acc)
 	}
 	endpoint := auth.PortalBaseURL(acc.Site) + "/billing/meter/get-user-resource"

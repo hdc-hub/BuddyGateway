@@ -7,6 +7,7 @@ struct GatewayConfig: Codable, Equatable {
     var workbuddyApiKey: String
     var workbuddyAiApiKey: String
     var qwenworkApiKey: String
+    var qwenworkIntlApiKey: String?
     var requireApiKey: Bool
     var desensitize: Bool
     var routeOverrides: [String: String]?
@@ -28,15 +29,19 @@ struct GatewayStatus: Codable, Equatable {
     var workbuddyAccounts: Int
     var codebuddyAccounts: Int
     var qwenworkAccounts: Int
+    var qwenworkIntlAccounts: Int?
     var workbuddyModels: Int
     var codebuddyModels: Int
     var qwenworkModels: Int
+    var qwenworkIntlModels: Int?
     var workbuddyMedia: Int?
     var codebuddyMedia: Int?
     var qwenworkMedia: Int?
+    var qwenworkIntlMedia: Int?
     var workbuddyExcluded: Int?
     var codebuddyExcluded: Int?
     var qwenworkExcluded: Int?
+    var qwenworkIntlExcluded: Int?
     var config: GatewayConfig
 
     static func == (lhs: GatewayStatus, rhs: GatewayStatus) -> Bool {
@@ -53,15 +58,19 @@ struct GatewayStatus: Codable, Equatable {
         lhs.workbuddyAccounts == rhs.workbuddyAccounts &&
         lhs.codebuddyAccounts == rhs.codebuddyAccounts &&
         lhs.qwenworkAccounts == rhs.qwenworkAccounts &&
+        lhs.qwenworkIntlAccounts == rhs.qwenworkIntlAccounts &&
         lhs.workbuddyModels == rhs.workbuddyModels &&
         lhs.codebuddyModels == rhs.codebuddyModels &&
         lhs.qwenworkModels == rhs.qwenworkModels &&
+        lhs.qwenworkIntlModels == rhs.qwenworkIntlModels &&
         lhs.workbuddyMedia == rhs.workbuddyMedia &&
         lhs.codebuddyMedia == rhs.codebuddyMedia &&
         lhs.qwenworkMedia == rhs.qwenworkMedia &&
+        lhs.qwenworkIntlMedia == rhs.qwenworkIntlMedia &&
         lhs.workbuddyExcluded == rhs.workbuddyExcluded &&
         lhs.codebuddyExcluded == rhs.codebuddyExcluded &&
         lhs.qwenworkExcluded == rhs.qwenworkExcluded &&
+        lhs.qwenworkIntlExcluded == rhs.qwenworkIntlExcluded &&
         lhs.config == rhs.config
     }
 
@@ -168,6 +177,7 @@ struct ChannelModelsResponse: Codable, Equatable {
     var workbuddy: ChannelModels
     var workbuddyAi: ChannelModels
     var qwenwork: ChannelModels
+    var qwenworkIntl: ChannelModels?
     var byAccount: [String: ChannelModels]?
     var quickCount: Int?
     var fullCount: Int?
@@ -246,6 +256,16 @@ struct AccountInfo: Codable, Identifiable, Equatable {
     var models: [ModelInfo]
     var modelsUpdatedAt: Int64?
     var modelsSource: String?
+    var health: String?
+    var catalogWarning: String?
+
+    var refreshWarnings: [String] {
+        var result: [String] = []
+        if !(lastError ?? "").isEmpty || needsRelogin { result.append("登录状态异常") }
+        if !(credits.lastError ?? "").isEmpty { result.append("积分未更新") }
+        if !(catalogWarning ?? "").isEmpty { result.append("模型目录未更新") }
+        return result
+    }
 
     var siteLabel: String {
         site == "domestic" ? "国内站" : "国际站"
@@ -262,6 +282,7 @@ struct AccountInfo: Codable, Identifiable, Equatable {
     }
 
     var needsRelogin: Bool {
+        if let health, health != "disabled" { return health == "login" }
         let combined = ((lastError ?? "") + " " + (credits.lastError ?? "")).lowercased()
         guard !combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         return combined.contains("refresh token")
@@ -277,7 +298,7 @@ struct AccountInfo: Codable, Identifiable, Equatable {
 
     var isExhausted: Bool {
         guard let rem = credits.remaining else { return false }
-        return rem <= 0 && credits.unlimited != true && (credits.lastError ?? "").isEmpty
+        return rem <= 0 && credits.unlimited != true
     }
 
     var tokenExpiringSoon: Bool {
@@ -315,6 +336,11 @@ struct OAuthStartResponse: Codable {
     var product: String?
     var site: String?
     var error: String?
+}
+
+struct SyncResponse: Decodable {
+    let ok: Bool
+    let account: AccountInfo
 }
 
 struct OAuthPollResponse: Codable {

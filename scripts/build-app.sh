@@ -37,31 +37,23 @@ done
 if [[ -n "${DEFAULT_RUN_DIR}" ]]; then
   OUT_DIR="${BUDDY_APP_OUT:-${DEFAULT_RUN_DIR}}"
 else
-  OUT_DIR="${BUDDY_APP_OUT:-${ROOT}/dist}"
+  OUT_DIR="${BUDDY_APP_OUT:-${ROOT}/../BuddyGateway-Run}"
 fi
 # 编译缓存与打包目录独立于源码和账号数据。
 BUILD_DIR="${BUDDY_BUILD_DIR:-${TMPDIR:-/tmp}/BuddyGateway.build-$UID}"
-# 显式指定项目内路径时，仅允许 dist/，兼容旧构建方式。
-ALLOWED_DIST="${ROOT}/dist"
-for D in "${OUT_DIR}" "${BUILD_DIR}"; do
-  case "${D}/" in
-    "${ALLOWED_DIST}/"*) ;;                       # 项目内 dist/：允许
-    "${ROOT}/"*)
-      echo "ERROR: 产物目录位于源码树内且不在 dist/ 下（${D}），会与源码混放。" >&2
-      echo "       请改用 dist/ 或指定源码树之外的目录。" >&2
-      exit 1 ;;
-    *) ;;                                          # 源码树之外：允许
-  esac
-done
-
-mkdir -p "${OUT_DIR}" "${BUILD_DIR}"
-OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
-BUILD_DIR="$(cd "${BUILD_DIR}" && pwd)"
-
-if [[ "${BUILD_DIR}" == "${OUT_DIR}" ]]; then
-  echo "ERROR: 构建目录与运行目录不能相同。" >&2
-  exit 1
-fi
+# Resolve symlinks and .. before writing any build products.
+python3 - "$ROOT" "$OUT_DIR" "$BUILD_DIR" <<'PYTHON'
+from pathlib import Path
+import sys
+root, out, build = (Path(p).resolve() for p in sys.argv[1:])
+if any(d == root or root in d.parents for d in (out, build)):
+    sys.exit("ERROR: 应用及编译缓存必须位于源码目录之外")
+if out == build or out in build.parents or build in out.parents:
+    sys.exit("ERROR: 运行目录和编译缓存必须互相独立")
+PYTHON
+mkdir -p "$OUT_DIR" "$BUILD_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
+BUILD_DIR="$(cd "$BUILD_DIR" && pwd -P)"
 CORE_BIN="${BUILD_DIR}/buddy-core"
 TMP_APP="${BUILD_DIR}/${APP_NAME}.app"
 SWIFT_SCRATCH="${BUILD_DIR}/swift-scratch"
@@ -131,7 +123,7 @@ cat > "${TMP_APP}/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.1.0</string>
+    <string>1.2.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
@@ -156,34 +148,9 @@ plutil -insert SourceRevision -string "$REV · $DIGEST" "$TMP_APP/Contents/Info.
 codesign --force --deep --sign - "${TMP_APP}"
 codesign --verify --deep --strict "${TMP_APP}"
 
-# Keep the existing app intact until the staged copy passes verification.
-if [[ -L "${APP_BUNDLE}" || ( -e "${APP_BUNDLE}" && ! -d "${APP_BUNDLE}/Contents" ) ]]; then
-  echo "ERROR: 目标不是标准应用目录：${APP_BUNDLE}" >&2
-  exit 1
-fi
-STAGE="$(mktemp -d "${OUT_DIR}/.BuddyGateway-install.XXXXXX")"
-ditto --norsrc "${TMP_APP}" "${STAGE}/BuddyGateway.app"
-codesign --verify --deep --strict "${STAGE}/BuddyGateway.app"
-if [[ -d "${APP_BUNDLE}" ]]; then
-  if [[ "$(plutil -extract CFBundleIdentifier raw "${APP_BUNDLE}/Contents/Info.plist")" != com.hdc.buddygateway ]]; then
-    echo "ERROR: 目标应用标识不匹配，已停止替换。" >&2
-    exit 1
-  fi
-  BACKUPS="$OUT_DIR/.BuddyGateway-backups"
-  mkdir -p "$BACKUPS"
-  BACKUP="$(mktemp "$BACKUPS/previous.XXXXXXXX")"
-  ditto -c -k --keepParent --norsrc "$APP_BUNDLE" "$BACKUP"
-  unzip -tq "$BACKUP"
-  mv "$BACKUP" "$BACKUPS/previous.zip"
-  mv "$APP_BUNDLE" "$STAGE/previous.app"
-fi
-if ! mv "${STAGE}/BuddyGateway.app" "${APP_BUNDLE}"; then
-  if [[ -d "${STAGE}/previous.app" ]]; then
-    mv "${STAGE}/previous.app" "${APP_BUNDLE}"
-  fi
-  exit 1
-fi
-rm -rf "${STAGE}" "${TMP_APP}"
+# Temporary rollback copy is released only after installation checks.
+python3 "$ROOT/scripts/install-app.py" "$TMP_APP" "$APP_BUNDLE"
+rm -rf "$TMP_APP"
 
 echo
 echo "==> Done: ${APP_BUNDLE}"

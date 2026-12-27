@@ -1,18 +1,20 @@
 # BuddyGateway
 
-**在 Mac 上用一个本地网关管理 WorkBuddy、WorkBuddy AI 和 QwenWork。** 通过浏览器登录已有账号后，Claude Code、Codex CLI 和其他兼容客户端就能使用对应渠道的模型。每个渠道有独立的地址、API Key 和账号优先级，支持流式对话和本地用量统计。
+**在 Mac 上用一个本地网关管理 WorkBuddy、WorkBuddy AI、QwenWork 和 QwenWork 国际。** 通过浏览器登录已有账号后，Claude Code、Codex CLI 和其他兼容客户端就能使用对应渠道的模型。每个渠道有独立的地址、API Key 和账号优先级，支持流式对话和本地用量统计。
 
-**v1.1.0** · Apple Silicon · macOS 14+ · SwiftUI + Go + SQLite · [MIT](LICENSE)
+**v1.2.0** · Apple Silicon · macOS 14+ · SwiftUI + Go + SQLite · [MIT](LICENSE)
 
 [快速开始](#快速开始) · [客户端接入](#客户端接入) · [多账号调度](#多账号调度) · [模型探测](#模型探测) · [用量统计](#用量统计) · [常见问题](#常见问题) · [开发与测试](#开发与测试)
 
-**1.1.0 亮点** 按渠道设置账号优先级，选择快速或完整探测，在概览中对比账号用量、缓存命中率和每日积分余额。
+**1.2.0 更新** 刷新失败时保留上次有效余额和模型目录，账号卡片会标明未更新的项目。重复登录保留启停状态、排序和已有备注，显式填写的新备注优先。概览新增上游推理次数、切换原因和每日积分净变动。
+
+内核在一分钟内连续五次启动失败或退出后暂停自动重启。请查看概览的退出提示，检查数据目录和应用包后点「重新连接」。
 
 ## 快速开始
 
 ### 1. 构建并启动
 
-准备好 Git、Go 1.26 或更高版本，以及包含 Swift 5.9+ 和 macOS 14+ SDK 的 Xcode 工具链。构建脚本会编译 Go 内核和 SwiftUI 应用，链接系统 SQLite，完成本地签名和校验。
+准备好 Git、Python 3.9+、Go 1.26 或更高版本，以及包含 Swift 5.9+ 和 macOS 14+ SDK 的 Xcode 工具链。构建脚本会编译 Go 内核和 SwiftUI 应用，链接系统 SQLite，完成本地签名和校验。
 
 在终端中执行以下命令。示例将 App 放在仓库的同级目录，方便独立更新和备份。
 
@@ -24,13 +26,15 @@ export BUDDY_APP_OUT="$(dirname "$PWD")/BuddyGateway-Run"
 open "$BUDDY_APP_OUT/BuddyGateway.app"
 ```
 
-已有安装时，请先从菜单栏退出旧版，并将 `BUDDY_APP_OUT` 指向原 App **所在的目录**。如果已安装并运行当前版本，可直接从下一步开始。
+已有安装时，请将 `BUDDY_APP_OUT` 指向原 App **所在的目录**。如果已安装并运行当前版本，可直接从下一步开始。
 
 ### 2. 添加账号
 
 1. 在侧边栏选择渠道，点击 **添加账号**，按浏览器提示完成 OAuth 登录。无需运行上游桌面客户端。
+   - WorkBuddy / WorkBuddy AI：跳到对应站点授权。
+   - QwenWork（国内）/ QwenWork 国际：走各自站点的设备授权流（PKCE + 轮询 `deviceToken`），浏览器会打开对应站点（`qwenwork.cn` 或 `qwenwork.ai`）的账号选择页，**请确认选的是你想登录的那个站点账号**——国内站与国际站账号体系完全独立，国内账号不能用于国际站。
 2. 返回 App，确认新账号卡片已出现并启用。等待模型列表加载，复制一个可用的对话模型 ID。
-3. 打开 **客户端接入**，选择同一渠道，复制 Base URL 和 API Key。也可以直接复制页面提供的客户端配置。
+3. 打开 **客户端接入**，选择同一渠道（四个并排选项之一），复制 Base URL 和 API Key。也可以直接复制页面提供的客户端配置（每个渠道的 Claude Code / Codex CLI / 通用接口 子选项各自记忆）。
 
 > 添加第二个账号时，如果浏览器自动登录了原账号，请用 **复制新登录链接** 在无痕窗口中打开。同一身份再次登录会更新已有账号。
 
@@ -67,6 +71,7 @@ export BUDDY_BASE_URL="http://127.0.0.1:8787/workbuddy-ai/v1"
 | WorkBuddy | 国内站 | `http://127.0.0.1:8787/workbuddy/v1` | `http://127.0.0.1:8787/workbuddy` |
 | WorkBuddy AI | 国际站 | `http://127.0.0.1:8787/workbuddy-ai/v1` | `http://127.0.0.1:8787/workbuddy-ai` |
 | QwenWork | 国内站 | `http://127.0.0.1:8787/qwenwork/v1` | `http://127.0.0.1:8787/qwenwork` |
+| QwenWork 国际 | 国际站 | `http://127.0.0.1:8787/qwenwork-intl/v1` | `http://127.0.0.1:8787/qwenwork-intl` |
 
 **地址、Key 和模型 ID 要来自同一渠道。** 网关只在所选渠道内切换账号。旧的统一入口 `/v1` 已停用。
 
@@ -137,7 +142,26 @@ codex -c 'model_provider="buddy"' -m "$BUDDY_MODEL"
 | 图片生成与编辑 | `POST /images/generations`、`POST /images/edits` | WorkBuddy、WorkBuddy AI |
 | 搜索与网页抓取 | `POST /search`、`POST /agentic_search`、`POST /webfetch` | WorkBuddy、WorkBuddy AI |
 
-具体能力取决于上游账号权限和模型目录。QwenWork 仅提供对话相关能力。
+具体能力取决于上游账号权限和模型目录。QwenWork 与 QwenWork 国际仅提供对话相关能力。
+
+### 模型目录说明（QwenWork 两站）
+
+QwenWork（国内）和 QwenWork 国际在账号同步时，都会用 Cosy 签名请求各自站点的 `GET /algo/api/v2/model/list?Encode=1`，取 `qwork` 场景构造模型列表（`modelsSource` 分别为 `qwenwork_catalog` 和 `qwenwork_intl_catalog`）。名称、描述、`is_vl`（视觉）、`is_reasoning`（思考徽标）和 `context_config` 默认上下文均以上游返回为准；读取失败时优先保留已有目录。没有可用目录时才使用静态清单。两站输出上限统一为 32,000 Token，内置联网搜索暂不支持。
+
+| 项 | QwenWork（国内站，`/qwenwork`） | QwenWork 国际（`/qwenwork-intl`） |
+| --- | --- | --- |
+| 上游网关 | `gateway.qwenwork.cn` | `gateway.qwenwork.ai` |
+| 当前档位数量 | 16 个 | 3 个 |
+| 常见模型 ID | `flash`、`pro`、`qwen4-max`、`qwen3.8-max-preview`、`qwen3.8-flash`、`glm-5.4`、`glm-5.3`、`deepseek-flash`、`deepseek-v4-pro`、`step-5` 等 | `qwork-auto`、`qwork-advanced`、`qwork-ultimate` |
+| 默认上下文 | 多为 1M（`minimax-m4` 500K、`kimi-k3.2-flash` 999,963） | 1M / 1M / 900K |
+| 思考徽标 | `true`（请求里的 `reasoning_effort` 仍可控制开关） | `false`（上游返回的原值） |
+
+注意事项：
+
+- **档位是路由池**：`qwork-*` 或 `flash`/`pro` 背后由上游调度具体基座模型，上游不回显单一基座名。国际站目前上游只提供 3 个档位，**不是漏读**。
+- **旧国内站别名兼容**：`qwenwork-standard` / `qwenwork-lite` → `flash`，`qwenwork-advanced` / `qwenwork-ultimate` → `pro`，`qwen4-max-preview` → `qwen4-max`，`deepseek-v4-flash` → `deepseek-flash`。这些别名只在 `qwenwork` 渠道内解析，不会跨渠道回退。
+- **额度不足时的显示**：账号 `remaining <= 0` 时，付费模型会被归入渠道页底部的「不可用模型（额度不足）」，此时 `/v1/models` 只列可用模型（返回空列表或较少条数），概览的渠道计数也会相应减少。充值/获得额度后点账号卡片「刷新」即可恢复。
+- **与免费模型区分**：千问的 `price_factor` 是积分倍率（国际站为 0 仅表示不加价、仍扣套餐积分），因此千问档位一律标为非免费。
 
 ## 多账号调度
 
@@ -170,9 +194,9 @@ codex -c 'model_provider="buddy"' -m "$BUDDY_MODEL"
 
 在 **概览** 选择今日、昨日、近 7 天、近 30 天或累计。趋势图可在 Token 和请求次数之间切换，累计跨度超过 60 天时按周展示，超过 365 天时按月展示。
 
-- **今日账号用量** 始终按本机当天显示。点击账号可查看每日最后一次有效积分余额。余额变化可能包含充值和其他客户端的消费。
+- **今日账号用量** 始终按本机当天显示。点击账号可查看每日首次与最后一次有效余额。净变动为后者减去前者，含充值和其他客户端消费。升级当天从首个可用快照开始，缺失的历史首次余额显示为「—」。
 - **用量明细** 支持按模型、渠道或账号汇总。可筛选渠道、搜索模型、展开模型查看账号分布，或将筛选后的汇总行导出为 CSV。
-- **调用详情** 可筛选全部、成功、失败、已取消和限流。点击单条记录查看协议、请求路径、流式标记、首字耗时和错误摘要。
+- **调用详情** 可按成功、失败、取消、限流、切换、超时和额度不足筛选。点击单条记录查看协议、请求路径、流式标记、首字耗时和错误摘要。
 
 | 指标 | 统计口径 |
 | --- | --- |
@@ -181,6 +205,8 @@ codex -c 'model_provider="buddy"' -m "$BUDDY_MODEL"
 | 请求成功率 | 2xx 请求数除以全部已记录请求数 |
 | 服务成功率 | 2xx 请求数除以扣除 499 后的请求数，429 仍在分母中 |
 | 取消 / 限流 / 失败 | 499 归为取消或中断，429 归为限流，其余非 2xx 归为失败 |
+
+**上游推理** 只统计有追踪记录的对话请求，包括重试及搜索过程的多轮推理。切换次数按发生切换的请求统计。旧版未记录的次数不作推算。展开调用详情可核对首选账号、最终账号、推理轮次和切换原因。国内千问的旧模型别名在汇总中合并到当前名称。
 
 每条网关调用记录只计一次，自动切换后归入最终账号。未返回用量的请求仍计次数。登录、健康检查、App 内模型测试和探测不计入调用统计。逐条记录保留 90 天，汇总长期保存。
 
@@ -199,7 +225,9 @@ BuddyGateway-Run/
     └── admin.sock          运行中的本机管理接口
 ```
 
-- **升级** 退出 App，备份整个数据目录，在原输出目录重新构建或替换 `BuddyGateway.app`。构建脚本覆盖旧版前会把旧 App 保存为 `.BuddyGateway-backups/previous.zip`。应用备份不包含账号和统计数据。
+- **升级** 将输出目录指向原应用所在目录。脚本先在独立临时目录用空账号检查新内核，再临时保留旧应用并替换。运行中的应用会退出并重新启动，通过签名、文件比对和内核检查后自动清理旧应用。原先关闭的应用保持关闭。验证失败时自动恢复旧版，恢复失败时会输出保留路径。
+- **数据** 升级脚本只替换应用包，保留同级的 `BuddyGatewayData`。使用自定义数据目录时请先退出应用再构建，之后按原来的环境变量启动。
+- **配置自动迁移** 从三渠道旧版升级时，`config.json` 会自动补齐第四渠道 Key `qwenworkIntlApiKey`（前缀 `sk-bg-qwi-`）并写回磁盘；其余三个渠道的 Key、端口、调度配置保持不变。
 - **迁移** 退出 App 后将应用和数据目录一起移动。SQLite 运行时可能有配套的 `-wal` 和 `-shm` 文件，备份时请保留整个目录。
 - **隐私** 本机网关会将请求发送到所选上游。统计库记录账号标识、模型、时间、状态、用量和诊断摘要。请勿上传数据目录或包含真实 Key 的配置、截图及日志。**复制代码** 会包含完整 Key，即使界面已将它隐藏。
 
@@ -208,18 +236,21 @@ BuddyGateway-Run/
 | 现象 | 建议检查 |
 | --- | --- |
 | `/health` 无法连接 | 确认 App 正在运行、代理已启动、端口与设置一致。切换端口发生冲突时会保留原端口 |
-| 返回 401 | 先核对渠道和 Key。重置 Key 后要同步更新客户端。账号卡片提示登录失效时重新登录 |
-| 返回 404 | 检查渠道前缀，确认模型 ID 出现在该渠道的目录中 |
+| 返回 401 | 先核对渠道和 Key：四个渠道各有独立 Key，拿 QwenWork 国内站的 Key 请求 `/qwenwork-intl` 也会 401。重置 Key 后要同步更新客户端。账号卡片提示登录失效时重新登录 |
+| 返回 404 | 检查渠道前缀和模型 ID 是否属于该渠道。例如拿国内站的 `qwen4-max` 请求国际站，或拿国际站的 `qwork-auto` 请求国内站，都会因不在该渠道目录中而 404 |
+| QwenWork 国际只显示 3 个模型 | 正常，国际站上游当前只提供 `qwork-auto` / `qwork-advanced` / `qwork-ultimate` 三个档位，与国内站 16 个档位不互通 |
+| 渠道页「可用模型」为空但账号已登录 | 先看是不是提示「当前账号额度不足」：额度耗尽时模型会归入底部「不可用模型」。若显示「未探测」，点「刷新」同步目录即可 |
+| 国内站模型上下文显示偏小（如 131K） | 旧版静态档位表写死的旧值。新版本已改为实时读取上游 `/algo/api/v2/model/list`；升级后在渠道页点「刷新」或重启 App 同步一次即可 |
 | 返回 403 / 11158 | 检查账号套餐和模型权限，换用当前账号可用的模型 |
 | 返回 429 / 503 | 查看账号是否处于冷却、停用或额度不足状态，避免连续重试 |
-| 返回 `unsupported_feature` | 检查所选渠道是否支持该接口，尤其是 QwenWork 的图片和搜索请求 |
+| 返回 `unsupported_feature` | 检查所选渠道是否支持该接口，QwenWork 和 QwenWork 国际的图片、搜索、网页抓取请求都会返回此错误 |
 | 升级后看不到账号 | 检查新旧 App 使用的数据目录是否一致，尤其是移到其他目录或改用环境变量后 |
 
 ## 开发与测试
 
 - [Go 内核](core/) 负责 OAuth、账号调度、协议转换、上游调用和 SQLite 统计。
 - [SwiftUI 界面](macos/Sources/BuddyGatewayApp/) 通过本机 Unix Socket 与内核通信。
-- [构建脚本](scripts/build-app.sh) 支持 `BUDDY_APP_OUT` 指定输出目录、`BUDDY_BUILD_DIR` 指定编译缓存目录。建议显式指定输出目录，避免覆盖其他安装。版本、源码指纹和构建时间可在设置中查看。
+- [构建脚本](scripts/build-app.sh) 支持 `BUDDY_APP_OUT` 指定输出目录、`BUDDY_BUILD_DIR` 指定编译缓存目录。两者必须位于源码之外且互不嵌套。未检测到现有运行目录时，默认输出到仓库同级的 `BuddyGateway-Run`。版本、源码指纹和构建时间可在设置中查看。
 
 在仓库根目录执行以下命令，分别检查内核和界面。
 
@@ -231,11 +262,11 @@ BuddyGateway-Run/
 <details>
 <summary>本机管理接口速查</summary>
 
-以下接口只通过 `admin.sock` 提供。管理接口的渠道标识为 `workbuddy`、`codebuddy`、`qwenwork`，其中 `codebuddy` 对应外部路径 `/workbuddy-ai`。
+以下接口只通过 `admin.sock` 提供。管理接口的渠道标识为 `workbuddy`、`codebuddy`、`qwenwork`、`qwenwork-intl`，其中 `codebuddy` 对应外部路径 `/workbuddy-ai`、`qwenwork-intl` 对应 `/qwenwork-intl`。
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| GET | `/admin/status`、`/admin/accounts` | 运行状态与账号列表，状态响应包含配置，请勿公开 |
+| GET | `/admin/status`、`/admin/accounts` | 运行状态与账号列表，状态响应包含配置（含 `qwenworkIntlAccounts` / `qwenworkIntlModels` 等第四渠道计数），请勿公开 |
 | GET / PUT | `/admin/config`、`/admin/schedules/{product}` | 网关配置和渠道调度 |
 | GET | `/admin/models/channels?product=codebuddy` | 渠道目录、账号级模型与探测任务数 |
 | POST | `/admin/models/probe`、`/admin/models/probe/stop?id=…` | 启动或停止探测 |

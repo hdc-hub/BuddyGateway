@@ -235,6 +235,12 @@ struct MenuBarContentView: View {
                     accounts: state.status?.qwenworkAccounts ?? 0,
                     models: state.status?.qwenworkModels ?? 0
                 )
+                channelRow(
+                    product: "qwenwork-intl",
+                    title: "QwenWork 国际",
+                    accounts: state.status?.qwenworkIntlAccounts ?? 0,
+                    models: state.status?.qwenworkIntlModels ?? 0
+                )
             }
             .padding(10)
             .background(BGTheme.surfaceSunken, in: RoundedRectangle(cornerRadius: 9, style: .continuous))

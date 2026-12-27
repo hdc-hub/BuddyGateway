@@ -14,12 +14,12 @@ import (
 )
 
 func rejectQwenMediaSearch(w http.ResponseWriter, r *http.Request, feature string) bool {
-	if ChannelFromPath(r.URL.Path) != config.ProductQwenWork {
-		return false
+	if ch := ChannelFromPath(r.URL.Path); ch != "" && !config.SupportsSearch(ch) {
+		writeOpenAIError(w, http.StatusBadRequest, "unsupported_feature",
+			feature+" is not supported on the "+ch+" channel")
+		return true
 	}
-	writeOpenAIError(w, http.StatusBadRequest, "unsupported_feature",
-		feature+" is not supported on the qwenwork channel")
-	return true
+	return false
 }
 
 // HandleImageGenerations serves POST /v1/images/generations.

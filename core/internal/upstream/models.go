@@ -29,8 +29,8 @@ func (c *Client) FetchModels(ctx context.Context, acc config.Account) ([]config.
 	}
 	// QwenWork has no WorkBuddy-style catalog endpoint; it exposes a fixed set
 	// of tiers selected through the X-Model-Key header.
-	if config.NormalizeProduct(acc.Product) == config.ProductQwenWork {
-		return c.FetchQwenModels(acc)
+	if p := config.NormalizeProduct(acc.Product); p == config.ProductQwenWork || p == config.ProductQwenWorkIntl {
+		return c.FetchQwenModels(ctx, acc)
 	}
 
 	bases := catalogCandidateBases(acc)

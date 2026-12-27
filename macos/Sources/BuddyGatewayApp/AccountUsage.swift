@@ -3,6 +3,7 @@ import SwiftUI
 private struct BalanceSample: Decodable {
     let day, account: String
     let remaining: Double
+    let opening: Double?
 }
 
 struct AccountUsage: View {
@@ -96,7 +97,7 @@ struct AccountUsage: View {
     private func balances(_ id: String) -> some View {
         let samples = history.filter { $0.account == id }
         return VStack(alignment: .leading, spacing: 6) {
-            Text("每日最后一次有效余额 · 与上次记录的差额包含充值和其他客户端用量")
+            Text("每日首次 → 末次有效余额 · 净变动包含充值和其他客户端用量，旧记录缺失项显示 —")
                 .foregroundStyle(BGTheme.textSecondary)
             if balanceError { Text("余额记录暂不可用") }
             else if samples.isEmpty { Text("暂无有效余额快照") }
@@ -104,9 +105,10 @@ struct AccountUsage: View {
                 HStack {
                     Text(samples[i].day)
                     Spacer()
+                    Text(samples[i].opening.map { String(format: "%.2f →", $0) } ?? "— →")
                     Text(String(format: "%.2f 积分", samples[i].remaining))
-                    if i + 1 < samples.count {
-                        Text(String(format: "%+.2f", samples[i].remaining - samples[i + 1].remaining))
+                    if let opening = samples[i].opening {
+                        Text(String(format: "%+.2f", samples[i].remaining - opening))
                             .frame(width: 85, alignment: .trailing)
                     } else { Text("—").frame(width: 85, alignment: .trailing) }
                 }.monospacedDigit()

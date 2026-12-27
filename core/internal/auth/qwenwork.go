@@ -22,12 +22,18 @@ import (
 // QwenWork does not use the WorkBuddy plugin OAuth. It uses an RFC-8628-style
 // device flow with PKCE (S256): the user opens a URL, picks an account, and the
 // gateway polls until the tokens appear.
+//
+// There are two sites, each with its own Ory issuer, gateway and device
+// wrapper:
+//   - domestic (qwenwork.cn): wrapper client id e883ade2-…, redirect
+//     qwenwork-cn://, issuer client id equals the wrapper client id.
+//   - international (qwenwork.ai): the wrapper only accepts the brand's
+//     oauthClientId cc65e5fc-… with redirect qwenwork:// and then forwards to
+//     the issuer client qwenwork-desktop-app with its own registered callback.
+//     The refresh body must carry the wrapper pair that minted the token.
 // ---------------------------------------------------------------------------
 
 const (
-	qwenGateway       = "https://gateway.qwenwork.cn"
-	qwenClientID      = "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb"
-	qwenRedirectURI   = "qwenwork-cn://"
 	qwenDevicePage    = "/device/selectAccounts"
 	qwenPollPath      = "/api/v1/deviceToken/poll"
 	qwenRefreshPath   = "/api/v1/deviceToken/refresh"
@@ -36,6 +42,35 @@ const (
 	qwenRelease       = "2.1.0-26111315"
 	qwenFlowTTL       = 10 * time.Minute
 )
+
+// qwenSite holds the per-site OAuth/wrapper parameters.
+type qwenSite struct {
+	gateway         string
+	wrapperClient   string // client_id sent to the device wrapper
+	wrapperRedirect string // redirect_uri sent to the device wrapper
+}
+
+var (
+	qwenSiteDomestic = qwenSite{
+		gateway:         "https://gateway.qwenwork.cn",
+		wrapperClient:   "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb",
+		wrapperRedirect: "qwenwork-cn://",
+	}
+	qwenSiteIntl = qwenSite{
+		gateway:         "https://gateway.qwenwork.ai",
+		wrapperClient:   "cc65e5fc-05bd-4f5d-a4e8-0df19aa3d75a",
+		wrapperRedirect: "qwenwork://",
+	}
+)
+
+// qwenSiteFor returns the site parameters for an account/product. The site is
+// implied by the product: qwenwork is domestic, qwenwork-intl is global.
+func qwenSiteFor(product string) qwenSite {
+	if config.NormalizeProduct(product) == config.ProductQwenWorkIntl {
+		return qwenSiteIntl
+	}
+	return qwenSiteDomestic
+}
 
 // qwenFlow holds the state of one in-flight device authorization.
 type qwenFlow struct {
@@ -74,7 +109,7 @@ func qwenUUID() (string, error) {
 }
 
 // qwenStart builds the authorization URL and the PKCE material for it.
-func qwenStart() (qwenFlow, string, error) {
+func qwenStart(site qwenSite) (qwenFlow, string, error) {
 	var f qwenFlow
 	verifier, err := qwenRandomURLSafe(48)
 	if err != nil {
@@ -100,19 +135,19 @@ func qwenStart() (qwenFlow, string, error) {
 	q.Set("challenge_method", "S256")
 	q.Set("nonce", f.nonce)
 	q.Set("machine_id", f.machineID)
-	q.Set("client_id", qwenClientID)
-	q.Set("redirect_uri", qwenRedirectURI)
-	return f, qwenGateway + qwenDevicePage + "?" + q.Encode(), nil
+	q.Set("client_id", site.wrapperClient)
+	q.Set("redirect_uri", site.wrapperRedirect)
+	return f, site.gateway + qwenDevicePage + "?" + q.Encode(), nil
 }
 
 // qwenPoll checks whether the user completed the authorization. It returns
 // nil tokens while the flow is still pending.
-func (c *Client) qwenPoll(ctx context.Context, f qwenFlow) (map[string]any, error) {
+func (c *Client) qwenPoll(ctx context.Context, f qwenFlow, site qwenSite) (map[string]any, error) {
 	q := url.Values{}
 	q.Set("nonce", f.nonce)
 	q.Set("verifier", f.verifier)
 	q.Set("challenge_method", "S256")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, qwenGateway+qwenPollPath+"?"+q.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, site.gateway+qwenPollPath+"?"+q.Encode(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -151,8 +186,16 @@ func (c *Client) qwenRefresh(ctx context.Context, acc config.Account) (*TokenDat
 	if refresh == "" {
 		return nil, fmt.Errorf("account %s has no refresh token", acc.ID)
 	}
-	body, _ := json.Marshal(map[string]any{"refresh_token": refresh, "target": "c"})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, qwenGateway+qwenRefreshPath, bytes.NewReader(body))
+	site := qwenSiteFor(acc.Product)
+	body := map[string]any{"refresh_token": refresh, "target": "c"}
+	if config.NormalizeProduct(acc.Product) == config.ProductQwenWorkIntl {
+		// The international gateway refuses a refresh unless it carries the
+		// wrapper client pair that minted the device token.
+		body["client_id"] = site.wrapperClient
+		body["redirect_uri"] = site.wrapperRedirect
+	}
+	raw, _ := json.Marshal(body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, site.gateway+qwenRefreshPath, bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
 	}
@@ -212,7 +255,7 @@ func qwenTokenFromPayload(payload map[string]any) *TokenData {
 
 // qwenAccountFromToken builds an Account from the device-flow tokens. The JWT
 // carries user_id (uid) which the signature requires.
-func qwenAccountFromToken(tok *TokenData, machineID, label string) config.Account {
+func qwenAccountFromToken(tok *TokenData, machineID, label string, site qwenSite, product string) config.Account {
 	claims := DecodeJWT(tok.BearerToken)
 	uid := firstStr(cleanStr(claims["user_id"]), cleanStr(claims["sub"]))
 	email := cleanStr(claims["email"])
@@ -225,15 +268,22 @@ func qwenAccountFromToken(tok *TokenData, machineID, label string) config.Accoun
 	} else if e, ok := asInt64(claims["exp"]); ok && e > 0 {
 		expMs = e * 1000
 	}
+	if product == "" {
+		product = config.ProductQwenWork
+	}
+	accountSite := config.SiteDomestic
+	if config.NormalizeProduct(product) == config.ProductQwenWorkIntl {
+		accountSite = config.SiteGlobal
+	}
 	return config.Account{
 		Label:          firstStr(strings.TrimSpace(label), name, uid, "QwenWork"),
-		Product:        config.ProductQwenWork,
-		Site:           config.SiteDomestic,
+		Product:        config.NormalizeProduct(product),
+		Site:           accountSite,
 		Enabled:        true,
 		UserID:         uid,
 		UserName:       name,
 		Email:          email,
-		Domain:         qwenGateway,
+		Domain:         site.gateway,
 		BearerToken:    strings.TrimSpace(tok.BearerToken),
 		RefreshToken:   strings.TrimSpace(tok.RefreshToken),
 		TokenExpiresAt: expMs,

@@ -121,7 +121,15 @@ func BuildHeaders(acc config.Account, endpoint, conversationID string) http.Head
 }
 
 // ChatRequest is the protocol-neutral internal chat request sent to Tencent Buddy upstream.
+type DispatchTrace struct {
+	Initial      string `json:"initial,omitempty"`
+	Attempts     int    `json:"attempts,omitempty"`
+	SwitchReason string `json:"switchReason,omitempty"`
+	RetryReason  string `json:"retryReason,omitempty"`
+	Rounds       int    `json:"rounds,omitempty"`
+}
 type ChatRequest struct {
+	Trace           *DispatchTrace
 	Account         config.Account
 	Model           string
 	ConversationID  string
@@ -215,7 +223,7 @@ func IsClientCanceled(err error) bool {
 func (c *Client) Chat(ctx context.Context, req ChatRequest, onEvent func(StreamEvent)) (ChatResult, error) {
 	// QwenWork uses a completely different wire protocol (Cosy signed requests
 	// and double-wrapped SSE), so it never goes through the WorkBuddy path.
-	if config.NormalizeProduct(req.Account.Product) == config.ProductQwenWork {
+	if p := config.NormalizeProduct(req.Account.Product); p == config.ProductQwenWork || p == config.ProductQwenWorkIntl {
 		return c.qwenChat(ctx, req, onEvent)
 	}
 	res, err := c.chatOnce(ctx, req, onEvent)
@@ -223,6 +231,9 @@ func (c *Client) Chat(ctx context.Context, req ChatRequest, onEvent func(StreamE
 	if err != nil && req.Desensitize && !req.FoldSystem && Is11128Error(err) && !res.Started && ctx.Err() == nil {
 		retryReq := req
 		retryReq.FoldSystem = true
+		if req.Trace != nil {
+			req.Trace.RetryReason = "format"
+		}
 		return c.chatOnce(ctx, retryReq, onEvent)
 	}
 	return res, err
@@ -281,6 +292,9 @@ func (c *Client) chatOnce(ctx context.Context, req ChatRequest, onEvent func(Str
 
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if req.Trace != nil {
+		req.Trace.Attempts++
+	}
 	resp, err := c.HTTP.Do(httpReq.WithContext(streamCtx))
 	if err != nil {
 		if IsClientCanceled(err) || ctx.Err() != nil {

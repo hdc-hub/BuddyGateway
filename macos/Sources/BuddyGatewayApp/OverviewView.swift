@@ -28,7 +28,7 @@ struct OverviewView: View {
             items.append(ActionItem(
                 id: "core-disconnected",
                 title: "本地网关内核连接中断",
-                subtitle: "正在等待 buddy-core 监听 admin.sock，可尝试立即刷新状态。",
+                subtitle: state.coreDiagnostic ?? "正在等待 buddy-core 监听 admin.sock，可尝试立即刷新状态。",
                 tone: .warning,
                 badge: "未连接",
                 buttonTitle: "重新连接",
@@ -54,7 +54,7 @@ struct OverviewView: View {
                 items.append(ActionItem(
                     id: "relogin-\(acc.id)",
                     title: "\(productLabel) · \(acc.label)",
-                    subtitle: "登录凭据已在上游失效（被吊销或 401），需重新扫码登录恢复。",
+                    subtitle: "登录已失效或缺少可用凭据，请重新登录。",
                     tone: .danger,
                     badge: "需重新登录",
                     buttonTitle: "去重新登录",
@@ -70,6 +70,16 @@ struct OverviewView: View {
                     badge: "额度耗尽",
                     buttonTitle: "查看渠道",
                     isDangerButton: false,
+                    action: { state.selectTab(tabForProduct(acc.product)) }
+                ))
+            } else if acc.health == "stale" || acc.health == "cooldown" {
+                let cooling = acc.health == "cooldown"
+                items.append(ActionItem(
+                    id: "health-\(acc.id)",
+                    title: "\(productLabel) · \(acc.label)",
+                    subtitle: cooling ? "账号暂时冷却，稍后将自动恢复调度。" : acc.refreshWarnings.joined(separator: "、"),
+                    tone: .warning, badge: cooling ? "冷却中" : "待更新",
+                    buttonTitle: "查看渠道", isDangerButton: false,
                     action: { state.selectTab(tabForProduct(acc.product)) }
                 ))
             } else if acc.tokenExpiringSoon && !acc.hasRefreshToken {
@@ -92,11 +102,14 @@ struct OverviewView: View {
         let q = state.globalSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty, let cm = state.channelModels else { return [] }
         var out: [SearchMatch] = []
-        let pairs: [(String, SidebarItem, ChannelModels)] = [
+        var pairs: [(String, SidebarItem, ChannelModels)] = [
             ("workbuddy", .workbuddy, cm.workbuddy),
             ("codebuddy", .codebuddy, cm.workbuddyAi),
             ("qwenwork", .qwenwork, cm.qwenwork),
         ]
+        if let qwi = cm.qwenworkIntl {
+            pairs.append(("qwenwork-intl", .qwenworkIntl, qwi))
+        }
         for (prod, tab, group) in pairs {
             for m in group.chat + group.media {
                 if m.id.lowercased().contains(q) || m.name.lowercased().contains(q) {
@@ -279,6 +292,7 @@ struct OverviewView: View {
                     channelAccountChip("workbuddy", label: "WB", tab: .workbuddy, accounts: state.workbuddyAccounts)
                     channelAccountChip("codebuddy", label: "AI", tab: .codebuddy, accounts: state.codebuddyAccounts)
                     channelAccountChip("qwenwork", label: "QW", tab: .qwenwork, accounts: state.qwenworkAccounts)
+                    channelAccountChip("qwenwork-intl", label: "QWI", tab: .qwenworkIntl, accounts: state.qwenworkIntlAccounts)
                 }
             }
         }
@@ -400,6 +414,7 @@ struct OverviewView: View {
         case "workbuddy": return .workbuddy
         case "codebuddy": return .codebuddy
         case "qwenwork": return .qwenwork
+        case "qwenwork-intl": return .qwenworkIntl
         default: return .overview
         }
     }

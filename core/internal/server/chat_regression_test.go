@@ -69,6 +69,9 @@ func TestFailoverOnlyBeforeOutput(t *testing.T) {
 			if int(calls.Load()) != tc.wantCalls || len(entries) != 1 || entries[0].Status != tc.wantLog {
 				t.Fatalf("calls=%d logs=%+v body=%s", calls.Load(), entries, w.Body.String())
 			}
+			if entries[0].Attempts != tc.wantCalls || entries[0].Initial == "" || (entries[0].SwitchReason != "") != (tc.wantCalls == 2) {
+				t.Fatalf("trace: %+v", entries[0].DispatchTrace)
+			}
 			if tc.wantCalls == 2 && entries[0].AccountID != "backup" {
 				t.Error("logged original account after switch")
 			}

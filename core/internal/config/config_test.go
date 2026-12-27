@@ -91,3 +91,70 @@ func TestFailedDeleteAndClearAreAtomic(t *testing.T) {
 		t.Fatal("probe cleared in memory")
 	}
 }
+
+func TestQwenWorkIntlProduct(t *testing.T) {
+	for _, alias := range []string{"qwenwork-intl", "qwenwork_intl", "qwi", "QwenWork-Intl"} {
+		if !IsKnownProduct(alias) {
+			t.Errorf("IsKnownProduct(%q) = false, want true", alias)
+		}
+		if got := NormalizeProduct(alias); got != ProductQwenWorkIntl {
+			t.Errorf("NormalizeProduct(%q) = %q, want %q", alias, got, ProductQwenWorkIntl)
+		}
+	}
+	if got := NormalizeProduct("qwenwork"); got != ProductQwenWork {
+		t.Fatalf("domestic qwenwork alias broke: %q", got)
+	}
+	if got := ProductLabel(ProductQwenWorkIntl); got != "QwenWork 国际" {
+		t.Fatalf("ProductLabel(qwenwork-intl) = %q", got)
+	}
+	if got := DefaultSiteForProduct(ProductQwenWorkIntl); got != SiteGlobal {
+		t.Fatalf("DefaultSiteForProduct(qwenwork-intl) = %q, want global", got)
+	}
+	if got := DefaultSiteForProduct(ProductQwenWork); got != SiteDomestic {
+		t.Fatalf("DefaultSiteForProduct(qwenwork) = %q, want domestic", got)
+	}
+	found := false
+	for _, p := range AllProducts {
+		if p == ProductQwenWorkIntl {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("AllProducts missing %q: %v", ProductQwenWorkIntl, AllProducts)
+	}
+}
+
+func TestQwenWorkIntlAPIKeyMigration(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	// Simulate an older config.json written before the international channel existed.
+	old := `{"host":"127.0.0.1","port":8787,"workbuddyApiKey":"wb-key","workbuddyAiApiKey":"ai-key","qwenworkApiKey":"qw-key","requireApiKey":true,"desensitize":true,"routeOverrides":{}}`
+	if err := os.WriteFile(cfgPath, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := store.Config()
+	if cfg.QwenWorkIntlAPIKey == "" {
+		t.Fatal("expected migration to generate a dedicated qwenwork-intl API key")
+	}
+	if cfg.QwenWorkIntlAPIKey == cfg.QwenWorkAPIKey || cfg.QwenWorkIntlAPIKey == cfg.WorkBuddyAPIKey {
+		t.Fatal("qwenwork-intl key must be distinct from other channels")
+	}
+	if got := cfg.KeyForProduct(ProductQwenWorkIntl); got != cfg.QwenWorkIntlAPIKey {
+		t.Fatalf("KeyForProduct(qwenwork-intl) = %q, want %q", got, cfg.QwenWorkIntlAPIKey)
+	}
+	if cfg.WorkBuddyAPIKey != "wb-key" || cfg.QwenWorkAPIKey != "qw-key" {
+		t.Fatal("existing channel keys must be preserved")
+	}
+	// Reloading must be stable (no regeneration on every start).
+	store2, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store2.Config().QwenWorkIntlAPIKey != cfg.QwenWorkIntlAPIKey {
+		t.Fatal("qwenwork-intl key changed across restart")
+	}
+}

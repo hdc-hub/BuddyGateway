@@ -8,10 +8,12 @@ private struct CallDetail: Decodable, Identifiable {
     let stream: Bool?
     let error: String?
     let known: Bool?
+    let initial, switchReason, retryReason, errorKind: String?
+    let attempts, rounds: Int?
 
     enum CodingKeys: String, CodingKey {
         case id, timestamp, product, model, account, label, status, input, output, cached, first, latency
-        case method, path, stream, error, known
+        case method, path, stream, error, known, initial, switchReason, retryReason, errorKind, attempts, rounds
         case protocolName = "protocol"
     }
 }
@@ -29,7 +31,7 @@ struct RecentCalls: View {
     private var filterOptions: [BGSegmentedOption<String>] {
         [.init(value: "", title: "全部"), .init(value: "success", title: "成功"),
          .init(value: "failed", title: "失败"), .init(value: "canceled", title: "已取消"),
-         .init(value: "limited", title: "限流")]
+         .init(value: "limited", title: "限流"), .init(value: "switched", title: "切换"), .init(value: "timeout", title: "超时"), .init(value: "quota", title: "额度")]
     }
 
     var body: some View {
@@ -192,9 +194,26 @@ struct RecentCalls: View {
         }
     }
 
+    private func dispatchInfo(_ row: CallDetail, _ name: String) -> String {
+        let kinds = ["limited":"限流","quota":"额度不足","busy":"服务繁忙","permission":"权限不足",
+                     "auth":"登录异常","request":"请求参数","upstream":"上游异常","incomplete":"响应中断",
+                     "timeout":"超时","canceled":"取消","network":"网络异常","format":"格式兼容"]
+        var parts: [String] = []
+        if let n = row.attempts, n > 0 {
+            let first = state.accounts.first { $0.id == row.initial }?.label ?? (row.initial == row.account ? name : "历史账号")
+            parts = ["首选 \(first)", "最终 \(name)", "推理 \(n) 次", "对话 \(row.rounds ?? 1) 轮"]
+        }
+        for (title, value) in [("切换", row.switchReason), ("重试", row.retryReason), ("错误", row.errorKind)] {
+            if let key = value, !key.isEmpty { parts.append(title + " · " + (kinds[key] ?? key)) }
+        }
+        return parts.joined(separator: "    ")
+    }
+
     @ViewBuilder
     private func expandedDetail(_ row: CallDetail, accountName: String, errText: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
+            let info = dispatchInfo(row, accountName)
+            if !info.isEmpty { Text(info).font(.caption).textSelection(.enabled) }
             HStack(spacing: 12) {
                 let reqLine = [row.method, row.path].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
                 if !reqLine.isEmpty {

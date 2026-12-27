@@ -19,11 +19,7 @@ struct SetupView: View {
     private var baseURL: String { "http://\(cfg.host):\(cfg.port)" }
 
     private var channelOptions: [BGSegmentedOption<String>] {
-        [
-            BGSegmentedOption(value: "workbuddy", title: "WorkBuddy"),
-            BGSegmentedOption(value: "codebuddy", title: "WorkBuddy AI"),
-            BGSegmentedOption(value: "qwenwork", title: "QwenWork"),
-        ]
+        ChannelDefinition.all.map { BGSegmentedOption(value: $0.id, title: $0.title) }
     }
 
     private var snippetBinding: Binding<String> {
@@ -40,7 +36,7 @@ struct SetupView: View {
                     Text("客户端接入")
                         .font(.system(size: 20, weight: .semibold))
                         .foregroundStyle(BGTheme.textPrimary)
-                    Text("跨渠道的全局 /v1 入口已停用，仅保留三个独立渠道入口，各自使用独立 API Key。")
+                    Text("跨渠道的全局 /v1 入口已停用，仅保留四个独立渠道入口，各自使用独立 API Key。")
                         .font(.system(size: 12))
                         .foregroundStyle(BGTheme.warning)
                 }
@@ -78,25 +74,18 @@ struct SetupView: View {
     }
 
     private func channelTitle(_ product: String) -> String {
-        switch product {
-        case "workbuddy": return "WorkBuddy 独立 API"
-        case "qwenwork": return "QwenWork 独立 API"
-        default: return "WorkBuddy AI 独立 API"
-        }
+        AppState.productLabel(product) + " 独立 API"
     }
 
     private func channelBasePath(_ product: String) -> String {
-        switch product {
-        case "workbuddy": return "/workbuddy/v1"
-        case "qwenwork": return "/qwenwork/v1"
-        default: return "/workbuddy-ai/v1"
-        }
+        ChannelDefinition.lookup(product)?.path ?? ""
     }
 
     private func channelKey(_ product: String) -> String {
         switch product {
         case "workbuddy": return cfg.workbuddyApiKey
         case "qwenwork": return cfg.qwenworkApiKey
+        case "qwenwork-intl": return cfg.qwenworkIntlApiKey ?? ""
         default: return cfg.workbuddyAiApiKey
         }
     }
@@ -107,33 +96,23 @@ struct SetupView: View {
             Task { await state.updateConfig(rotateWorkBuddyKey: true) }
         case "qwenwork":
             Task { await state.updateConfig(rotateQwenworkKey: true) }
+        case "qwenwork-intl":
+            Task { await state.updateConfig(rotateQwenworkIntlKey: true) }
         default:
             Task { await state.updateConfig(rotateWorkBuddyAIKey: true) }
         }
     }
 
     private func sampleModel(_ product: String) -> String {
-        switch product {
-        case "workbuddy": return "glm-5.4"
-        case "qwenwork": return "qwen4-max"
-        default: return "gpt-5.6-sol"
-        }
+        ChannelDefinition.lookup(product)?.model ?? ""
     }
 
     private func fastModel(_ product: String) -> String {
-        switch product {
-        case "workbuddy": return "minimax-m3.1-flash"
-        case "qwenwork": return "qwenwork-standard"
-        default: return "gpt-5.6-luna"
-        }
+        ChannelDefinition.lookup(product)?.fast ?? ""
     }
 
     private func sampleImage(_ product: String) -> String {
-        switch product {
-        case "workbuddy": return "hunyuan-image-alpha"
-        case "qwenwork": return ""
-        default: return "hy-image-3.5"
-        }
+        ChannelDefinition.lookup(product)?.image ?? ""
     }
 }
 
@@ -184,7 +163,7 @@ private struct ChannelSetupCard: View {
                 "  -H \"Content-Type: application/json\" \\",
                 "  -d '{\"model\":\"\(sampleModel)\",\"messages\":[{\"role\":\"user\",\"content\":\"你好\"}]}'",
             ]
-            if product != "qwenwork" {
+            if product != "qwenwork" && product != "qwenwork-intl" {
                 lines.append("")
                 lines.append("# 生图  $BUDDY_BASE_URL/images/generations  {\"model\":\"\(sampleImage)\",\"prompt\":\"一只橘猫\"}")
                 lines.append("# 搜索  $BUDDY_BASE_URL/search              {\"query\":\"Go 1.26 release notes\",\"max_results\":5}")
@@ -375,7 +354,7 @@ struct SettingsView: View {
                                 set: { v in Task { await state.updateConfig(requireApiKey: v) } }
                             ))
                             .font(.system(size: 13))
-                            Text("开启后三个渠道入口必须携带各自的 API Key，否则返回 401；关闭后本机任意程序都可直接调用网关。")
+                            Text("开启后各渠道入口必须携带各自的 API Key，否则返回 401；关闭后本机任意程序都可直接调用网关。")
                                 .font(.system(size: 11))
                                 .foregroundStyle(BGTheme.textTertiary)
                                 .padding(.leading, 20)

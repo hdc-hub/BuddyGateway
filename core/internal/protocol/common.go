@@ -17,6 +17,8 @@ import (
 
 // LogEntry records one handled API request in the in-memory ring buffer.
 type LogEntry struct {
+	upstream.DispatchTrace
+	ErrorKind    string `json:"errorKind,omitempty"`
 	UsageKnown   bool   `json:"usageKnown"`
 	ID           string `json:"id"`
 	Timestamp    int64  `json:"timestamp"`
@@ -54,6 +56,8 @@ func ChannelFromPath(path string) string {
 		return config.ProductWorkBuddy
 	case strings.HasPrefix(path, "/workbuddy-ai/v1") || path == "/workbuddy-ai/health":
 		return config.ProductCodeBuddy
+	case strings.HasPrefix(path, "/qwenwork-intl/v1") || path == "/qwenwork-intl/health":
+		return config.ProductQwenWorkIntl
 	case strings.HasPrefix(path, "/qwenwork/v1") || path == "/qwenwork/health":
 		return config.ProductQwenWork
 	default:
@@ -107,6 +111,10 @@ var builtinWebSearchToolDef = map[string]any{
 // ExecuteChatWithSearch updates req.Account when a different account actually
 // handled this request. Keep all later search rounds on that same account.
 func (h *Handler) ExecuteChatWithSearch(ctx context.Context, req *upstream.ChatRequest, search bool, onEvent func(upstream.StreamEvent)) (upstream.ChatResult, error) {
+	req.Trace = &upstream.DispatchTrace{Initial: req.Account.ID}
+	if search && !config.SupportsSearch(req.Account.Product) {
+		return upstream.ChatResult{}, &upstream.UpstreamError{Status: 400, Message: "unsupported_feature: web search"}
+	}
 	if !search {
 		return h.callWithCooldown(ctx, req, true, onEvent)
 	}
@@ -241,6 +249,7 @@ func (h *Handler) ExecuteChatWithSearch(ctx context.Context, req *upstream.ChatR
 // Retry only explicit upstream rejections before the first content or tool
 // delta. A transport failure may already have incurred a charge.
 func (h *Handler) callWithCooldown(ctx context.Context, req *upstream.ChatRequest, allowAlternate bool, onEvent func(upstream.StreamEvent)) (upstream.ChatResult, error) {
+	req.Trace.Rounds++
 	for {
 		res, err := h.Router.ChatWithAuthRetry(ctx, *req, onEvent)
 		var ue *upstream.UpstreamError
@@ -262,6 +271,7 @@ func (h *Handler) callWithCooldown(ctx context.Context, req *upstream.ChatReques
 		if altErr != nil || ctx.Err() != nil {
 			return res, err
 		}
+		req.Trace.SwitchReason = errorKind(ue)
 		req.Account = alt.Account
 		req.DefaultEffort = h.Router.DefaultEffort(alt.Account.ID, req.Model)
 		allowAlternate = false
@@ -359,4 +369,39 @@ func recordLog(rec LogRecorder, entry LogEntry) {
 		entry.Timestamp = time.Now().UnixMilli()
 	}
 	rec.Record(entry)
+}
+
+func errorKind(err error) string {
+	if err == nil {
+		return ""
+	}
+	var ue *upstream.UpstreamError
+	if errors.As(err, &ue) {
+		switch {
+		case ue.Code == 6004 || ue.Status == 429:
+			return "limited"
+		case ue.Code == 14018 || ue.Status == 402:
+			return "quota"
+		case ue.Status == 401:
+			return "auth"
+		case ue.Status == 403 || ue.Code == 11158:
+			return "permission"
+		case ue.Status == 503:
+			return "busy"
+		case ue.Status >= 500:
+			return "upstream"
+		default:
+			return "request"
+		}
+	}
+	if errors.Is(err, upstream.ErrIncompleteStream) {
+		return "incomplete"
+	}
+	if errors.Is(err, upstream.ErrStreamIdle) || errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if upstream.IsClientCanceled(err) {
+		return "canceled"
+	}
+	return "network"
 }

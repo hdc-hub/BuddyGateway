@@ -119,7 +119,7 @@ func (s *Store) Advance(product, exhausted string) error {
 }
 func (a Account) Exhausted() bool {
 	c := a.Credits
-	return !c.Unlimited && c.Remaining != nil && *c.Remaining <= 0 && c.LastError == ""
+	return !c.Unlimited && c.Remaining != nil && *c.Remaining <= 0
 }
 
 func (a Account) NeedsLogin() bool {
@@ -132,5 +132,31 @@ func (a Account) NeedsLogin() bool {
 	return false
 }
 func (a Account) ReadyForDispatch(now int64) bool {
-	return a.Enabled && strings.TrimSpace(a.BearerToken) != "" && a.CooldownUntil <= now && !a.NeedsLogin()
+	h := a.Health(now)
+	return h == "ready" || h == "stale" || h == "exhausted"
+}
+
+func (s *Store) CatalogRevision() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.revision
+}
+func (a Account) Health(now int64) string {
+	switch {
+	case !a.Enabled:
+		return "disabled"
+	case a.NeedsLogin() || strings.TrimSpace(a.BearerToken) == "" || (a.TokenExpiresAt > 0 && a.TokenExpiresAt <= now && a.RefreshToken == ""):
+		return "login"
+	case a.CooldownUntil > now:
+		return "cooldown"
+	case a.Exhausted():
+		return "exhausted"
+	case a.Credits.LastError != "" || a.CatalogWarning != "" || a.LastError != "":
+		return "stale"
+	default:
+		return "ready"
+	}
+}
+func SupportsSearch(product string) bool {
+	return IsKnownProduct(product) && (NormalizeProduct(product) == ProductWorkBuddy || NormalizeProduct(product) == ProductCodeBuddy)
 }

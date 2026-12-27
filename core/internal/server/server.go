@@ -148,6 +148,7 @@ func (p *ProxyServer) BuildHandler() http.Handler {
 	registerChannelRoutes(mux, "/workbuddy", h)
 	registerChannelRoutes(mux, "/workbuddy-ai", h)
 	registerChannelRoutes(mux, "/qwenwork", h)
+	registerChannelRoutes(mux, "/qwenwork-intl", h)
 
 	// Root health (no auth) for quick liveness checks.
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -159,6 +160,7 @@ func (p *ProxyServer) BuildHandler() http.Handler {
 				"GET http://" + p.addrForResponse() + "/workbuddy/health",
 				"GET http://" + p.addrForResponse() + "/workbuddy-ai/health",
 				"GET http://" + p.addrForResponse() + "/qwenwork/health",
+				"GET http://" + p.addrForResponse() + "/qwenwork-intl/health",
 			},
 		})
 	})
@@ -190,7 +192,7 @@ func (p *ProxyServer) BuildHandler() http.Handler {
 			w.WriteHeader(http.StatusNotFound)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"error": map[string]any{
-					"message": "unified /v1 has been retired; use /workbuddy/v1, /workbuddy-ai/v1, or /qwenwork/v1",
+					"message": "unified /v1 has been retired; use /workbuddy/v1, /workbuddy-ai/v1, /qwenwork/v1, or /qwenwork-intl/v1",
 					"type":    "not_found",
 				},
 			})
@@ -232,7 +234,7 @@ func (p *ProxyServer) BuildHandler() http.Handler {
 //
 // Paths outside the channel prefixes are returned unchanged.
 func normalizeChannelPath(p string) string {
-	for _, prefix := range []string{"/workbuddy-ai", "/workbuddy", "/qwenwork"} {
+	for _, prefix := range []string{"/workbuddy-ai", "/workbuddy", "/qwenwork-intl", "/qwenwork"} {
 		if p == prefix || p == prefix+"/" {
 			return prefix + "/health"
 		}

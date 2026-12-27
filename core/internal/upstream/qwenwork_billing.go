@@ -23,16 +23,17 @@ func (c *Client) FetchQwenCredits(ctx context.Context, acc config.Account) confi
 		snap.LastError = "missing token"
 		return snap
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, qwenGateway+qwenAccountPath, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, qwenGatewayFor(acc.Product)+qwenAccountPath, nil)
 	if err != nil {
 		snap.LastError = err.Error()
 		return snap
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+acc.BearerToken)
-	req.Header.Set("User-Agent", "QwenWork/"+qwenVersion)
-	req.Header.Set("X-QwenWork-Version", qwenVersion)
-	req.Header.Set("X-QwenWork-Release-Version", qwenRelease)
+	version, release := qwenClientVersions(acc.Product)
+	req.Header.Set("User-Agent", "QwenWork/"+version)
+	req.Header.Set("X-QwenWork-Version", version)
+	req.Header.Set("X-QwenWork-Release-Version", release)
 	req.Header.Set("X-QwenWork-Channel", "stable")
 
 	resp, err := c.HTTP.Do(req)
@@ -72,6 +73,10 @@ func (c *Client) FetchQwenCredits(ctx context.Context, acc config.Account) confi
 		return snap
 	}
 	snap.Remaining = payload.Data.Quota.Remaining
+	if payload.Data.Quota.Exceeded {
+		zero := 0.0
+		snap.Remaining = &zero
+	}
 	snap.Total = payload.Data.Quota.Total
 	snap.Used = payload.Data.Quota.Used
 	return snap

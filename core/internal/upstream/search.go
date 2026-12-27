@@ -270,6 +270,9 @@ func (c *Client) AgenticSearch(ctx context.Context, acc config.Account, query st
 }
 
 func (c *Client) postAgentTool(ctx context.Context, acc config.Account, path string, body any, out any) error {
+	if !config.SupportsSearch(acc.Product) {
+		return fmt.Errorf("unsupported_feature: channel does not support search")
+	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return err

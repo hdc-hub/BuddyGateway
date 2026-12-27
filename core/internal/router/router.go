@@ -43,9 +43,13 @@ type RouteSelection struct {
 }
 
 type Router struct {
-	Store    *config.Store
-	Auth     *auth.Client
-	Upstream *upstream.Client
+	flightsMu sync.Mutex
+	flights   map[string]*syncFlight
+	cacheMu   sync.Mutex
+	catalog   *catalogCache
+	Store     *config.Store
+	Auth      *auth.Client
+	Upstream  *upstream.Client
 
 	rrMu sync.Mutex
 	rr   map[string]int
@@ -102,68 +106,6 @@ func (r *Router) SyncAll(ctx context.Context, force bool) {
 	wg.Wait()
 }
 
-// SyncAccount refreshes token (if expiring or forced), fetches model catalog, and updates credits.
-func (r *Router) SyncAccount(ctx context.Context, accountID string, force bool) (config.Account, error) {
-	acc, err := r.refreshAccountToken(ctx, accountID, force)
-	if acc.ID == "" {
-		return config.Account{}, err
-	}
-	var lastErr string
-	if err != nil {
-		lastErr = err.Error()
-	}
-
-	// Fetch models if forced, empty, or stale.
-	catalogStale := len(acc.Models) == 0 || time.Since(time.UnixMilli(acc.ModelsUpdatedAt)) > config.DefaultCatalogTTL
-	if force || catalogStale {
-		models, src, err := r.Upstream.FetchModels(ctx, acc)
-		if err == nil && len(models) > 0 {
-			acc.Models = models
-			acc.ModelsSource = src
-			acc.ModelsUpdatedAt = time.Now().UnixMilli()
-		} else if err != nil && lastErr == "" {
-			lastErr = "models: " + err.Error()
-		}
-	}
-
-	// Fetch credits if forced or stale (> 15m).
-	creditsStale := acc.Credits.UpdatedAt == 0 || time.Since(time.UnixMilli(acc.Credits.UpdatedAt)) > 15*time.Minute
-	if !force && !catalogStale && !creditsStale && err == nil && !isAuthErrorText(acc.Credits.LastError) {
-		// An idle tick must not rewrite the file or erase a previous login error.
-		return acc, nil
-	}
-	if force || creditsStale {
-		acc.Credits = r.Upstream.FetchCredits(ctx, acc)
-	}
-	if isAuthErrorText(acc.Credits.LastError) && !force && strings.TrimSpace(acc.RefreshToken) != "" && lastErr == "" {
-		if refreshed, rErr := r.ForceRefresh(ctx, acc.ID); rErr == nil && refreshed.BearerToken != "" {
-			acc = refreshed
-			acc.Credits = r.Upstream.FetchCredits(ctx, acc)
-		} else if rErr != nil {
-			lastErr = rErr.Error()
-		}
-	}
-	if lastErr == "" && isAuthErrorText(acc.Credits.LastError) {
-		lastErr = acc.Credits.LastError
-	}
-
-	acc.LastError = lastErr
-	updated, _, err := r.Store.UpdateAccount(acc.ID, func(dst *config.Account) {
-		dst.Models = acc.Models
-		dst.ModelsSource = acc.ModelsSource
-		dst.ModelsUpdatedAt = acc.ModelsUpdatedAt
-		dst.Credits = acc.Credits
-		dst.LastError = acc.LastError
-	})
-	if err != nil {
-		return acc, err
-	}
-	if updated.Exhausted() {
-		r.AdvanceQuota(updated)
-	}
-	return updated, nil
-}
-
 // ParseModelPrefix extracts optional explicit product prefix: "wb/<id>" or "cb/<id>".
 func ParseModelPrefix(raw string) (forcedProduct, modelID string) {
 	s := strings.TrimSpace(raw)
@@ -178,6 +120,9 @@ func ParseModelPrefix(raw string) (forcedProduct, modelID string) {
 		{"cb/", config.ProductCodeBuddy},
 		{"cb:", config.ProductCodeBuddy},
 		{"codebuddy/", config.ProductCodeBuddy},
+		{"qwi/", config.ProductQwenWorkIntl},
+		{"qwi:", config.ProductQwenWorkIntl},
+		{"qwenwork-intl/", config.ProductQwenWorkIntl},
 		{"qw/", config.ProductQwenWork},
 		{"qw:", config.ProductQwenWork},
 		{"qwenwork/", config.ProductQwenWork},
@@ -233,7 +178,7 @@ func (r *Router) SelectAccount(ctx context.Context, requestedModel, preferredPro
 	if targetProduct == "" && cleanModel != "" {
 		if ov, ok := cfg.RouteOverrides[cleanModel]; ok && ov != "" {
 			switch ov {
-			case config.ProductWorkBuddy, config.ProductCodeBuddy, config.ProductQwenWork:
+			case config.ProductWorkBuddy, config.ProductCodeBuddy, config.ProductQwenWork, config.ProductQwenWorkIntl:
 				targetProduct = ov
 			default:
 				targetAccountID = ov
@@ -384,22 +329,19 @@ func (r *Router) selectEligible(ctx context.Context, product, cleanModel string,
 	}
 	// A manual preference survives drag ordering. Sequential mode starts at
 	// the saved cursor and wraps around only when necessary.
-	priority := func(id string) int {
-		pos := slices.Index(policy.Order, id)
-		if pos < 0 {
-			return len(policy.Order)
+	rank := make(map[string]int, len(policy.Order))
+	start := max(0, slices.Index(policy.Order, policy.Current))
+	for i, id := range policy.Order {
+		pos := i
+		if policy.Mode == config.Sequential {
+			pos = (i + len(policy.Order) - start) % len(policy.Order)
 		}
-		switch policy.Mode {
-		case config.Sequential:
-			return (pos + len(policy.Order) - slices.Index(policy.Order, policy.Current)) % len(policy.Order)
-		case config.Manual:
-			if id == policy.Primary {
-				return -1
-			}
+		if policy.Mode == config.Manual && id == policy.Primary {
+			pos = -1
 		}
-		return pos
+		rank[id] = pos
 	}
-	sort.SliceStable(pool, func(i, j int) bool { return priority(pool[i].ID) < priority(pool[j].ID) })
+	sort.SliceStable(pool, func(i, j int) bool { return rank[pool[i].ID] < rank[pool[j].ID] })
 	chosen := pool[0]
 	if policy.Mode == config.Balanced {
 		chosen = r.pickRR(key, pool)
@@ -547,7 +489,7 @@ func (r *Router) MergedModels(filterProduct string) []MergedModel {
 		}
 
 		override := cfg.RouteOverrides[id]
-		if override == config.ProductWorkBuddy || override == config.ProductCodeBuddy || override == config.ProductQwenWork {
+		if override == config.ProductWorkBuddy || override == config.ProductCodeBuddy || override == config.ProductQwenWork || override == config.ProductQwenWorkIntl {
 			if _, ok := e.byProduct[override]; ok {
 				selected = override
 			}
@@ -637,6 +579,9 @@ func (r *Router) refreshAccountToken(ctx context.Context, accountID string, forc
 	}
 
 	updated, ok, saveErr := r.Store.UpdateAccount(acc.ID, func(a *config.Account) {
+		if a.LoginGeneration != acc.LoginGeneration || a.BearerToken != acc.BearerToken {
+			return
+		}
 		a.BearerToken = tok.BearerToken
 		if tok.RefreshToken != "" {
 			a.RefreshToken = tok.RefreshToken
@@ -663,18 +608,20 @@ func (r *Router) refreshAccountToken(ctx context.Context, accountID string, forc
 func (r *Router) ForceRefresh(ctx context.Context, accountID string) (config.Account, error) {
 	acc, err := r.refreshAccountToken(ctx, accountID, true)
 	if err != nil && accountID != "" {
-		r.MarkAuthError(accountID, err.Error())
+		r.markCurrentAuthError(acc, err.Error())
 	}
 	return acc, err
 }
 
-// MarkAuthError records an authentication failure on an account.
-func (r *Router) MarkAuthError(accountID, errMsg string) {
-	if strings.TrimSpace(accountID) == "" || strings.TrimSpace(errMsg) == "" {
+// An old response must not change the health of a newer login.
+func (r *Router) markCurrentAuthError(snapshot config.Account, message string) {
+	if snapshot.ID == "" || message == "" {
 		return
 	}
-	_, _, _ = r.Store.UpdateAccount(accountID, func(a *config.Account) {
-		a.LastError = errMsg
+	_, _, _ = r.Store.UpdateAccount(snapshot.ID, func(a *config.Account) {
+		if a.LoginGeneration == snapshot.LoginGeneration && a.BearerToken == snapshot.BearerToken {
+			a.LastError = message
+		}
 	})
 }
 
@@ -691,23 +638,29 @@ func (r *Router) ChatWithAuthRetry(ctx context.Context, req upstream.ChatRequest
 		return res, err
 	}
 	if strings.TrimSpace(req.Account.RefreshToken) == "" {
-		r.MarkAuthError(req.Account.ID, err.Error())
+		r.markCurrentAuthError(req.Account, err.Error())
 		return res, err
 	}
 	refreshed, rErr := r.ForceRefresh(ctx, req.Account.ID)
+	if refreshed.LoginGeneration != req.Account.LoginGeneration {
+		return res, err
+	}
 	if rErr != nil || refreshed.BearerToken == "" || refreshed.BearerToken == req.Account.BearerToken {
 		if rErr == nil {
-			r.MarkAuthError(req.Account.ID, err.Error())
+			r.markCurrentAuthError(req.Account, err.Error())
 		}
 		return res, err
 	}
 	retryReq := req
 	retryReq.Account = refreshed
+	if req.Trace != nil {
+		req.Trace.RetryReason = "auth"
+	}
 	res2, err2 := r.Upstream.Chat(ctx, retryReq, onEvent)
 	if err2 != nil {
 		var ue2 *upstream.UpstreamError
 		if errors.As(err2, &ue2) && ue2.Status == http.StatusUnauthorized {
-			r.MarkAuthError(req.Account.ID, err2.Error())
+			r.markCurrentAuthError(refreshed, err2.Error())
 		}
 	}
 	return res2, err2
@@ -766,6 +719,13 @@ func findAccountModel(a config.Account, modelID string) (config.ModelInfo, bool)
 	}
 	if alias != nil {
 		return *alias, true
+	}
+	// Legacy QwenWork aliases (e.g. qwenwork-standard / qwenwork-ultimate)
+	// map to the live tier key the upstream actually serves.
+	if a.Product == config.ProductQwenWork {
+		if key := upstream.QwenResolveLegacyAlias(modelID); key != "" && !strings.EqualFold(key, modelID) {
+			return findAccountModel(a, key)
+		}
 	}
 	return config.ModelInfo{}, false
 }

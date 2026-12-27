@@ -103,36 +103,41 @@ func (a *AdminServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	wbGroup := groups[config.ProductWorkBuddy]
 	aiGroup := groups[config.ProductCodeBuddy]
 	qwGroup := groups[config.ProductQwenWork]
+	qwiGroup := groups[config.ProductQwenWorkIntl]
 
 	samples := []metrics.Sample{{Name: "/memory/classes/total:bytes"}, {Name: "/memory/classes/heap/released:bytes"}}
 	metrics.Read(samples)
 	memMB := float64(samples[0].Value.Uint64()-samples[1].Value.Uint64()) / (1024 * 1024)
 
 	writeAdminJSON(w, http.StatusOK, map[string]any{
-		"usageWarning":      a.Proxy.Logs.Warning(),
-		"running":           running,
-		"address":           addr,
-		"lastError":         lastErr,
-		"uptimeSeconds":     int64(time.Since(a.Proxy.StartedAt).Seconds()),
-		"memoryMB":          memMB,
-		"totalRequests":     a.Proxy.Logs.TotalRequests.Load(),
-		"successRequests":   a.Proxy.Logs.SuccessRequests.Load(),
-		"totalPromptTokens": a.Proxy.Logs.TotalPromptTok.Load(),
-		"totalOutputTokens": a.Proxy.Logs.TotalOutputTok.Load(),
-		"workbuddyAccounts": wbGroup.Accounts,
-		"codebuddyAccounts": aiGroup.Accounts,
-		"qwenworkAccounts":  qwGroup.Accounts,
-		"workbuddyModels":   wbGroup.Chat,
-		"codebuddyModels":   aiGroup.Chat,
-		"qwenworkModels":    qwGroup.Chat,
-		"workbuddyMedia":    wbGroup.Media,
-		"codebuddyMedia":    aiGroup.Media,
-		"qwenworkMedia":     qwGroup.Media,
-		"workbuddyExcluded": wbGroup.Excluded,
-		"codebuddyExcluded": aiGroup.Excluded,
-		"qwenworkExcluded":  qwGroup.Excluded,
-		"mergedModels":      wbGroup.Chat + aiGroup.Chat + qwGroup.Chat,
-		"config":            cfg,
+		"usageWarning":         a.Proxy.Logs.Warning(),
+		"running":              running,
+		"address":              addr,
+		"lastError":            lastErr,
+		"uptimeSeconds":        int64(time.Since(a.Proxy.StartedAt).Seconds()),
+		"memoryMB":             memMB,
+		"totalRequests":        a.Proxy.Logs.TotalRequests.Load(),
+		"successRequests":      a.Proxy.Logs.SuccessRequests.Load(),
+		"totalPromptTokens":    a.Proxy.Logs.TotalPromptTok.Load(),
+		"totalOutputTokens":    a.Proxy.Logs.TotalOutputTok.Load(),
+		"workbuddyAccounts":    wbGroup.Accounts,
+		"codebuddyAccounts":    aiGroup.Accounts,
+		"qwenworkAccounts":     qwGroup.Accounts,
+		"qwenworkIntlAccounts": qwiGroup.Accounts,
+		"workbuddyModels":      wbGroup.Chat,
+		"codebuddyModels":      aiGroup.Chat,
+		"qwenworkModels":       qwGroup.Chat,
+		"qwenworkIntlModels":   qwiGroup.Chat,
+		"workbuddyMedia":       wbGroup.Media,
+		"codebuddyMedia":       aiGroup.Media,
+		"qwenworkMedia":        qwGroup.Media,
+		"qwenworkIntlMedia":    qwiGroup.Media,
+		"workbuddyExcluded":    wbGroup.Excluded,
+		"codebuddyExcluded":    aiGroup.Excluded,
+		"qwenworkExcluded":     qwGroup.Excluded,
+		"qwenworkIntlExcluded": qwiGroup.Excluded,
+		"mergedModels":         wbGroup.Chat + aiGroup.Chat + qwGroup.Chat + qwiGroup.Chat,
+		"config":               cfg,
 	})
 }
 
@@ -228,7 +233,7 @@ func (a *AdminServer) handleOAuthPoll(w http.ResponseWriter, r *http.Request) {
 
 func (a *AdminServer) handleAccountSync(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	acc, err := a.Proxy.Router.SyncAccount(ctx, id, true)
 	if err != nil {
@@ -340,10 +345,12 @@ func (a *AdminServer) handleGetChannelModels(w http.ResponseWriter, r *http.Requ
 	wb := groups[config.ProductWorkBuddy]
 	ai := groups[config.ProductCodeBuddy]
 	qw := groups[config.ProductQwenWork]
+	qwi := groups[config.ProductQwenWorkIntl]
 	writeAdminJSON(w, http.StatusOK, map[string]any{
 		"workbuddy":     wb,
 		"workbuddyAi":   ai,
 		"qwenwork":      qw,
+		"qwenworkIntl":  qwi,
 		"probeStatuses": statuses,
 		"quickCount":    quick,
 		"fullCount":     full,
@@ -430,14 +437,15 @@ func (a *AdminServer) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 
 func (a *AdminServer) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Port                 *int    `json:"port"`
-		Desensitize          *bool   `json:"desensitize"`
-		RequireAPIKey        *bool   `json:"requireApiKey"`
-		RotateAPIKey         bool    `json:"rotateApiKey"`
-		RotateWorkBuddyKey   bool    `json:"rotateWorkBuddyKey"`
-		RotateWorkBuddyAIKey bool    `json:"rotateWorkBuddyAiKey"`
-		RotateQwenWorkKey    bool    `json:"rotateQwenworkKey"`
-		APIKey               *string `json:"apiKey"`
+		Port                  *int    `json:"port"`
+		Desensitize           *bool   `json:"desensitize"`
+		RequireAPIKey         *bool   `json:"requireApiKey"`
+		RotateAPIKey          bool    `json:"rotateApiKey"`
+		RotateWorkBuddyKey    bool    `json:"rotateWorkBuddyKey"`
+		RotateWorkBuddyAIKey  bool    `json:"rotateWorkBuddyAiKey"`
+		RotateQwenWorkKey     bool    `json:"rotateQwenworkKey"`
+		RotateQwenWorkIntlKey bool    `json:"rotateQwenworkIntlKey"`
+		APIKey                *string `json:"apiKey"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeAdminJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid JSON"})
@@ -461,6 +469,9 @@ func (a *AdminServer) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if body.RotateQwenWorkKey {
 			c.QwenWorkAPIKey = config.NewChannelAPIKey("qw")
+		}
+		if body.RotateQwenWorkIntlKey {
+			c.QwenWorkIntlAPIKey = config.NewChannelAPIKey("qwi")
 		}
 	})
 	if err != nil {

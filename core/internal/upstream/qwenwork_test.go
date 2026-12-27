@@ -1,12 +1,15 @@
 package upstream
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -145,36 +148,53 @@ func TestQwenBuildBodyRejectsEmptyMessages(t *testing.T) {
 	}
 }
 
-func TestQwenTierCatalog(t *testing.T) {
+func TestQwenDomesticStaticFallbackCatalog(t *testing.T) {
+	// No reachable HTTP client -> live read fails -> static fallback must
+	// mirror the real domestic catalog (16 tiers, 1M context except
+	// minimax-m4 500K / kimi-k3.2-flash 999963), not the old 131K values.
 	c := &Client{}
-	models, src, err := c.FetchQwenModels(config.Account{Product: config.ProductQwenWork, BearerToken: "t"})
+	models, src, err := c.FetchQwenModels(context.Background(), config.Account{Product: config.ProductQwenWork, BearerToken: "t"})
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
 	if src != "qwenwork_tiers" {
 		t.Fatalf("unexpected source %q", src)
 	}
-	if len(models) == 0 {
-		t.Fatal("expected a non-empty tier catalog")
+	if len(models) != 16 {
+		t.Fatalf("expected 16 domestic tiers, got %d", len(models))
 	}
-	seen := map[string]bool{}
+	seen := map[string]config.ModelInfo{}
 	for _, m := range models {
 		if m.ID == "" || m.UpstreamID == "" {
-			t.Fatalf("tier missing id: %+v", m)
+			t.Fatalf("tier missing id/upstream: %+v", m)
 		}
-		if m.UpstreamID == "" {
-			t.Fatalf("tier missing upstream key (X-Model-Key): %+v", m)
-		}
-		if seen[m.ID] {
+		if _, dup := seen[m.ID]; dup {
 			t.Fatalf("duplicate tier %q", m.ID)
 		}
-		seen[m.ID] = true
+		seen[m.ID] = m
 		if m.Product != config.ProductQwenWork || m.Site != config.SiteDomestic {
 			t.Fatalf("tier has wrong product/site: %+v", m)
 		}
+		if m.MaxInputTokens < 500000 {
+			t.Fatalf("domestic tier %s context still too small: %d", m.ID, m.MaxInputTokens)
+		}
+		if !m.SupportsReasoning || !m.SupportsImages || !m.SupportsTools {
+			t.Fatalf("domestic tier %s capability flags wrong: %+v", m.ID, m)
+		}
 	}
-	if !seen["qwen4-max"] {
-		t.Fatal("expected the flagship tier qwen4-max")
+	for _, want := range []string{"flash", "pro", "qwen4-max", "qwen3.8-max-preview", "qwen3.8-flash", "kimi-k3.2-flash", "minimax-m4", "step-5", "glm-5.4", "ling-3.1-flash", "deepseek-flash", "deepseek-v4-pro", "glm-5.3", "glm-5.3-flash", "kimi-k3.1-pro", "minimax-m3.1-flash"} {
+		if _, ok := seen[want]; !ok {
+			t.Errorf("missing domestic tier %q", want)
+		}
+	}
+	if seen["minimax-m4"].MaxInputTokens != 500000 {
+		t.Errorf("minimax-m4 context = %d, want 500000", seen["minimax-m4"].MaxInputTokens)
+	}
+	if seen["kimi-k3.2-flash"].MaxInputTokens != 999963 {
+		t.Errorf("kimi-k3.2-flash context = %d, want 999963", seen["kimi-k3.2-flash"].MaxInputTokens)
+	}
+	if seen["qwen4-max"].MaxInputTokens != 1000000 {
+		t.Errorf("qwen4-max context = %d, want 1000000", seen["qwen4-max"].MaxInputTokens)
 	}
 }
 
@@ -193,15 +213,19 @@ func mustJSONString(s string) string {
 }
 
 func TestQwenResolveTierMapsAliases(t *testing.T) {
+	// Legacy domestic aliases collapse to the tier keys the live upstream
+	// actually exposes (flash / pro / qwen4-max / deepseek-flash ...).
 	cases := map[string]string{
-		"qwenwork-ultimate":  "flagship",
+		"qwenwork-ultimate":  "pro",
 		"qwenwork-advanced":  "pro",
 		"qwenwork-standard":  "flash",
-		"qwenwork-lite":      "lite",
+		"qwenwork-lite":      "flash",
 		"qwen4-max-preview":  "qwen4-max",
 		"deepseek-v4-flash":  "deepseek-flash",
 		"qwen4-max":          "qwen4-max",
 		"GLM-5.3":            "glm-5.3",
+		"flash":              "flash",
+		"pro":                "pro",
 		"":                   "flash",
 		"some-unknown-model": "some-unknown-model",
 	}
@@ -268,5 +292,206 @@ func TestQwenReadStreamToolCallsDeltaAndOrder(t *testing.T) {
 	}
 	if !sawFinish {
 		t.Fatal("expected finish event")
+	}
+}
+
+func TestQwenIntlStaticFallback(t *testing.T) {
+	// No HTTP client -> live request fails -> static fallback must match the
+	// real upstream catalog shape (three tiers, not marked free, context 1M/1M/900K).
+	c := &Client{}
+	models, src, err := c.FetchQwenModels(context.Background(), config.Account{Product: config.ProductQwenWorkIntl, BearerToken: "t", Site: config.SiteGlobal})
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if src != "qwenwork_intl_tiers" {
+		t.Fatalf("unexpected source %q", src)
+	}
+	ids := map[string]bool{}
+	ctx := map[string]int{}
+	for _, m := range models {
+		ids[m.ID] = true
+		ctx[m.ID] = m.MaxInputTokens
+		if m.Product != config.ProductQwenWorkIntl || m.Site != config.SiteGlobal {
+			t.Fatalf("intl tier has wrong product/site: %+v", m)
+		}
+		if m.Free {
+			t.Fatalf("intl tiers must not be marked free: %+v", m)
+		}
+		if m.SupportsReasoning {
+			t.Fatalf("intl tiers report is_reasoning=false upstream: %+v", m)
+		}
+	}
+	if len(ids) != 3 {
+		t.Fatalf("expected exactly 3 international tiers, got %v", ids)
+	}
+	if ctx["qwork-auto"] != 1000000 || ctx["qwork-advanced"] != 1000000 || ctx["qwork-ultimate"] != 900000 {
+		t.Fatalf("fallback context windows wrong: %v", ctx)
+	}
+	if ids["qwen4-max"] || ids["deepseek-v4-pro"] {
+		t.Fatalf("domestic model ids must not leak into the international catalog: %v", ids)
+	}
+}
+
+func TestQwenDefaultContext(t *testing.T) {
+	cfg := map[string]any{
+		"200K": map[string]any{"token_count": float64(200000)},
+		"400K": map[string]any{"token_count": float64(400000)},
+		"1M":   map[string]any{"token_count": float64(1000000), "is_default": true},
+	}
+	if got := qwenDefaultContext(cfg, 0); got != 1000000 {
+		t.Fatalf("default context = %d, want 1000000", got)
+	}
+	// No default flag: take the largest available.
+	cfg2 := map[string]any{"200K": map[string]any{"token_count": float64(200000)}, "400K": map[string]any{"token_count": float64(400000)}}
+	if got := qwenDefaultContext(cfg2, 0); got != 400000 {
+		t.Fatalf("max context = %d, want 400000", got)
+	}
+	if got := qwenDefaultContext(nil, 123); got != 123 {
+		t.Fatalf("fallback = %d, want 123", got)
+	}
+}
+
+func TestQwenIntlResolveTier(t *testing.T) {
+	if got := qwenResolveTierForProduct(config.ProductQwenWorkIntl, "qwork-auto"); got != "qwork-auto" {
+		t.Fatalf("qwork-auto resolved to %q", got)
+	}
+	if got := qwenResolveTierForProduct(config.ProductQwenWorkIntl, "qwork-advanced"); got != "qwork-advanced" {
+		t.Fatalf("qwork-advanced resolved to %q", got)
+	}
+	if got := qwenResolveTierForProduct(config.ProductQwenWorkIntl, ""); got != "qwork-auto" {
+		t.Fatalf("empty intl model resolved to %q", got)
+	}
+	// Domestic resolution must stay unchanged.
+	if got := qwenResolveTierForProduct(config.ProductQwenWork, "qwenwork-advanced"); got != "pro" {
+		t.Fatalf("domestic alias resolved to %q", got)
+	}
+}
+
+func TestQwenGatewayPerProduct(t *testing.T) {
+	if got := qwenGatewayFor(config.ProductQwenWork); got != "https://gateway.qwenwork.cn" {
+		t.Fatalf("domestic gateway = %q", got)
+	}
+	if got := qwenGatewayFor(config.ProductQwenWorkIntl); got != "https://gateway.qwenwork.ai" {
+		t.Fatalf("intl gateway = %q", got)
+	}
+	v, r := qwenClientVersions(config.ProductQwenWorkIntl)
+	if v == "" || r == "" {
+		t.Fatal("intl client version headers must be set")
+	}
+}
+
+func TestQwenIntlLiveCatalogRequest(t *testing.T) {
+	var gotPath, gotQuery, gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotQuery = r.URL.RawQuery
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"chat":[],"qwork":[
+			{"key":"qwork-auto","display_name":"Standard｜Qwen3.8-Flash","description":"Cost efficient","is_vl":true,"is_reasoning":false,"enable":true,"max_input_tokens":180000,"context_config":{"200K":{"token_count":200000},"1M":{"token_count":1000000,"is_default":true}}},
+			{"key":"qwork-advanced","display_name":"Pro","description":"Balanced","is_vl":true,"is_reasoning":true,"enable":false,"max_input_tokens":180000,"context_config":{"400K":{"token_count":400000,"is_default":true}}}
+		]}`))
+	}))
+	defer srv.Close()
+	orig := qwenGatewayOverride
+	qwenGatewayOverride = srv.URL
+	defer func() { qwenGatewayOverride = orig }()
+
+	c := &Client{HTTP: srv.Client()}
+	models, src, err := c.FetchQwenModels(context.Background(), config.Account{
+		Product: config.ProductQwenWorkIntl, Site: config.SiteGlobal, BearerToken: "t",
+		UserID: "u1", UserName: "n", Email: "e@x.y",
+	})
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if src != "qwenwork_intl_catalog" {
+		t.Fatalf("source = %q, want live catalog", src)
+	}
+	if gotPath != "/algo/api/v2/model/list" || gotQuery != "Encode=1" {
+		t.Fatalf("request path/query = %q %q", gotPath, gotQuery)
+	}
+	if !strings.HasPrefix(gotAuth, "Bearer COSY.") {
+		t.Fatalf("model list must be Cosy-signed, got auth %q", gotAuth[:min(20, len(gotAuth))])
+	}
+	if len(models) != 2 {
+		t.Fatalf("expected 2 tiers (enable flag must not filter), got %d: %+v", len(models), models)
+	}
+	if models[0].ID != "qwork-auto" || models[0].MaxInputTokens != 1000000 || models[0].SupportsReasoning {
+		t.Fatalf("qwork-auto parsed wrong: %+v", models[0])
+	}
+	if models[0].Name != "Standard｜Qwen3.8-Flash" || !models[0].SupportsImages {
+		t.Fatalf("qwork-auto name/vision wrong: %+v", models[0])
+	}
+	if models[1].ID != "qwork-advanced" || models[1].MaxInputTokens != 400000 || !models[1].SupportsReasoning {
+		t.Fatalf("qwork-advanced parsed wrong: %+v", models[1])
+	}
+	for _, m := range models {
+		if m.Product != config.ProductQwenWorkIntl || m.Site != config.SiteGlobal || m.Free {
+			t.Fatalf("bad product/site/free: %+v", m)
+		}
+	}
+}
+
+func TestQwenDomesticLiveCatalogRequest(t *testing.T) {
+	var gotPath, gotQuery, gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotQuery = r.URL.RawQuery
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"qwork":[
+			{"key":"qwen4-max","display_name":"Qwen4-Max","description":"强大出众，适合大型任务","is_vl":true,"is_reasoning":true,"enable":true,"max_input_tokens":1000000,"context_config":{"1M":{"is_default":true,"token_count":1000000},"20k":{"token_count":200000}},"price_factor":1.6},
+			{"key":"minimax-m4","display_name":"MiniMax-M4","description":"实时对话","is_vl":true,"is_reasoning":true,"enable":true,"max_input_tokens":500000,"context_config":{"50K":{"is_default":true,"token_count":500000}},"price_factor":0.64},
+			{"key":"kimi-k3.2-flash","display_name":"Kimi-K3.2-Flash","description":"更快、更省","is_vl":true,"is_reasoning":true,"enable":true,"max_input_tokens":999963,"context_config":{"1M":{"is_default":true,"token_count":999963}},"price_factor":0.35}
+		]}`))
+	}))
+	defer srv.Close()
+
+	orig := qwenDomesticGatewayOverride
+	qwenDomesticGatewayOverride = srv.URL
+	defer func() { qwenDomesticGatewayOverride = orig }()
+
+	c := &Client{HTTP: srv.Client()}
+	models, src, err := c.FetchQwenModels(context.Background(), config.Account{
+		Product: config.ProductQwenWork, Site: config.SiteDomestic, BearerToken: "t",
+		UserID: "u1", UserName: "n", Email: "e@x.y",
+	})
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if src != "qwenwork_catalog" {
+		t.Fatalf("source = %q, want live domestic catalog", src)
+	}
+	if gotPath != "/algo/api/v2/model/list" || gotQuery != "Encode=1" {
+		t.Fatalf("path/query = %q %q", gotPath, gotQuery)
+	}
+	if !strings.HasPrefix(gotAuth, "Bearer COSY.") {
+		t.Fatal("domestic model list must be Cosy-signed")
+	}
+	if len(models) != 3 {
+		t.Fatalf("expected 3 models, got %d", len(models))
+	}
+	byID := map[string]config.ModelInfo{}
+	for _, m := range models {
+		byID[m.ID] = m
+		if m.Product != config.ProductQwenWork || m.Site != config.SiteDomestic || m.Free {
+			t.Fatalf("wrong product/site/free: %+v", m)
+		}
+		if !m.SupportsReasoning || !m.SupportsImages {
+			t.Fatalf("capabilities not read from upstream: %+v", m)
+		}
+	}
+	if byID["qwen4-max"].MaxInputTokens != 1000000 {
+		t.Errorf("qwen4-max ctx = %d, want 1000000", byID["qwen4-max"].MaxInputTokens)
+	}
+	if byID["minimax-m4"].MaxInputTokens != 500000 {
+		t.Errorf("minimax-m4 ctx = %d, want 500000", byID["minimax-m4"].MaxInputTokens)
+	}
+	if byID["kimi-k3.2-flash"].MaxInputTokens != 999963 {
+		t.Errorf("kimi-k3.2-flash ctx = %d, want 999963", byID["kimi-k3.2-flash"].MaxInputTokens)
+	}
+	if byID["qwen4-max"].Name != "Qwen4-Max" || byID["qwen4-max"].Description == "" {
+		t.Errorf("name/desc not read from upstream: %+v", byID["qwen4-max"])
 	}
 }

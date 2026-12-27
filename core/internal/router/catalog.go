@@ -41,7 +41,7 @@ func availability(a config.Account, m config.ModelInfo, st config.ModelStatus, n
 	if !a.Enabled {
 		return "unavailable", "已停用"
 	}
-	if a.NeedsLogin() {
+	if a.Health(now) == "login" {
 		return "unavailable", "需重新登录"
 	}
 	if a.CooldownUntil > now || a.ModelCooldowns[m.ID] > now {
@@ -76,7 +76,7 @@ func statusRank(status string) int {
 }
 
 func (r *Router) ChannelModelsFor(product string) config.ChannelModels {
-	return buildChannel(config.NormalizeProduct(product), r.Store.Accounts(), r.Store.ModelStatuses(), time.Now().UnixMilli())
+	return r.snapshot().groups[config.NormalizeProduct(product)]
 }
 
 // ChannelCounts is a compact status snapshot. Polling the menu bar does
@@ -139,17 +139,54 @@ func (r *Router) ChannelCounts() map[string]*ChannelCounts {
 	return counts
 }
 
-// ChannelCatalogs shares one snapshot across all three channel views.
-func (r *Router) ChannelCatalogs() (map[string]config.ChannelModels, map[string]map[string]config.ModelStatus) {
-	accounts, statuses := r.Store.Accounts(), r.Store.ModelStatuses()
-	now := time.Now().UnixMilli()
-	groups := make(map[string]config.ChannelModels, len(config.AllProducts))
-	for _, product := range config.AllProducts {
-		groups[product] = buildChannel(product, accounts, statuses, now)
-	}
-	return groups, statuses
+// Treat published snapshots as immutable. Expire at the next eligibility change.
+type catalogCache struct {
+	rev        uint64
+	until      int64
+	groups     map[string]config.ChannelModels
+	individual map[string]map[string]config.ChannelModels
+	statuses   map[string]map[string]config.ModelStatus
 }
 
+func (r *Router) snapshot() *catalogCache {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	rev := r.Store.CatalogRevision()
+	now := time.Now().UnixMilli()
+	if c := r.catalog; c != nil && c.rev == rev && now < c.until {
+		return c
+	}
+	accounts := r.Store.Accounts()
+	c := &catalogCache{rev: rev, until: now + 60000, statuses: r.Store.ModelStatuses(), groups: map[string]config.ChannelModels{}, individual: map[string]map[string]config.ChannelModels{}}
+	expire := func(t int64) {
+		if t > now && t < c.until {
+			c.until = t
+		}
+	}
+	for _, p := range config.AllProducts {
+		c.groups[p] = buildChannel(p, accounts, c.statuses, now)
+		c.individual[p] = map[string]config.ChannelModels{}
+	}
+	for _, a := range accounts {
+		expire(a.CooldownUntil)
+		expire(a.TokenExpiresAt)
+		for _, t := range a.ModelCooldowns {
+			expire(t)
+		}
+		for _, st := range c.statuses[a.ID] {
+			expire(st.CheckedAt + probeTTL.Milliseconds())
+		}
+		if byID := c.individual[a.Product]; byID != nil {
+			byID[a.ID] = buildChannel(a.Product, []config.Account{a}, c.statuses, now)
+		}
+	}
+	r.catalog = c
+	return c
+}
+func (r *Router) ChannelCatalogs() (map[string]config.ChannelModels, map[string]map[string]config.ModelStatus) {
+	c := r.snapshot()
+	return c.groups, c.statuses
+}
 func buildChannel(product string, accounts []config.Account, statuses map[string]map[string]config.ModelStatus, now int64) config.ChannelModels {
 	out := config.ChannelModels{Product: product, Chat: []config.ModelView{}, Media: []config.ModelView{}, Unavailable: []config.ModelView{}}
 	other := map[string]bool{}
@@ -213,15 +250,9 @@ func probeDisplay(st config.ModelStatus) (string, string) {
 	}
 }
 
-// Return a separate catalog for each card only while its channel is visible.
 func (r *Router) AccountCatalogs(product string) map[string]config.ChannelModels {
-	out := map[string]config.ChannelModels{}
-	statuses := r.Store.ModelStatuses()
-	now := time.Now().UnixMilli()
-	for _, a := range r.Store.Accounts() {
-		if a.Product == product {
-			out[a.ID] = buildChannel(product, []config.Account{a}, statuses, now)
-		}
+	if !config.IsKnownProduct(product) {
+		return map[string]config.ChannelModels{}
 	}
-	return out
+	return r.snapshot().individual[config.NormalizeProduct(product)]
 }

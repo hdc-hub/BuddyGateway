@@ -6,6 +6,7 @@ enum SidebarItem: String, CaseIterable, Identifiable {
     case workbuddy = "WorkBuddy"
     case codebuddy = "WorkBuddy AI"
     case qwenwork = "QwenWork"
+    case qwenworkIntl = "QwenWork 国际"
     case setup = "客户端接入"
     case settings = "设置"
 
@@ -16,6 +17,7 @@ enum SidebarItem: String, CaseIterable, Identifiable {
         case .workbuddy: return "briefcase.fill"
         case .codebuddy: return "chevron.left.forwardslash.chevron.right"
         case .qwenwork: return "sparkles"
+        case .qwenworkIntl: return "globe"
         case .setup: return "slider.horizontal.3"
         case .settings: return "gearshape"
         }
@@ -65,6 +67,31 @@ final class CoreProcessManager {
     private let dataDir: String
     private let socketPath: String
     private var shuttingDown = false
+    private var failures: [TimeInterval] = []
+    private var pending: DispatchWorkItem?
+    var diagnostic: ((String?) -> Void)?
+
+    private func failed(_ message: String) {
+        guard !shuttingDown else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        failures.removeAll { now - $0 > 60 }
+        failures.append(now)
+        if failures.count >= 5 {
+            diagnostic?("\(message)，一分钟内连续失败，已暂停自动重启。点击重新连接重试。")
+            return
+        }
+        let delay = 1 << (failures.count - 1)
+        diagnostic?("\(message)，将在 \(delay) 秒后重试。")
+        let job = DispatchWorkItem { [weak self] in self?.startIfNeeded() }
+        pending = job
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay), execute: job)
+    }
+
+    func reconnect() {
+        pending?.cancel()
+        failures.removeAll()
+        startIfNeeded()
+    }
 
     init(dataDir: String, socketPath: String) {
         self.dataDir = dataDir
@@ -78,9 +105,9 @@ final class CoreProcessManager {
     }
 
     func startIfNeeded() {
-        if let p = process, p.isRunning { return }
+        guard !shuttingDown, process?.isRunning != true else { return }
         guard let bin = findCoreBinary() else {
-            NSLog("BuddyGateway: buddy-core binary not found")
+            diagnostic?("未找到可执行内核，请检查应用包。")
             return
         }
         try? FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
@@ -90,22 +117,24 @@ final class CoreProcessManager {
         p.arguments = ["--data-dir", dataDir, "--socket", socketPath]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
-        p.terminationHandler = { [weak self] _ in
-            guard let self = self, !self.shuttingDown else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                if !self.shuttingDown { self.startIfNeeded() }
+        p.terminationHandler = { [weak self] exited in
+            DispatchQueue.main.async {
+                guard let self, self.process === exited else { return }
+                self.process = nil
+                self.failed("内核退出（状态码 \(exited.terminationStatus)）")
             }
         }
         do {
             try p.run()
             self.process = p
         } catch {
-            NSLog("BuddyGateway: failed to launch buddy-core: \(error)")
+            failed("内核启动失败")
         }
     }
 
     func stop() {
         shuttingDown = true
+        pending?.cancel()
         if let p = process, p.isRunning {
             p.terminate()
             let deadline = Date().addingTimeInterval(8.0)
@@ -252,7 +281,12 @@ final class AppState: ObservableObject {
         self.sidebarCollapsed = prefs.sidebarCollapsed
     }
 
+    @Published var coreDiagnostic: String?
     func boot() {
+        coreManager.diagnostic = { [weak self] message in
+            self?.coreDiagnostic = message
+            self?.coreConnected = false
+        }
         coreManager.startIfNeeded()
         applyTheme()
         startSlowLoadTimer()
@@ -312,6 +346,7 @@ final class AppState: ObservableObject {
         case .workbuddy: return "workbuddy"
         case .codebuddy: return "codebuddy"
         case .qwenwork: return "qwenwork"
+        case .qwenworkIntl: return "qwenwork-intl"
         default: return ""
         }
     }
@@ -336,6 +371,7 @@ final class AppState: ObservableObject {
         case "workbuddy": selectTab(.workbuddy)
         case "codebuddy": selectTab(.codebuddy)
         case "qwenwork": selectTab(.qwenwork)
+        case "qwenwork-intl": selectTab(.qwenworkIntl)
         default: break
         }
     }
@@ -390,11 +426,15 @@ final class AppState: ObservableObject {
         accounts.filter { $0.product == "qwenwork" }
     }
 
+    var qwenworkIntlAccounts: [AccountInfo] {
+        accounts.filter { $0.product == "qwenwork-intl" }
+    }
+
     var attentionCount: Int {
         var n = 0
         if coreConnected && status?.running == false { n += 1 }
         for acc in accounts where acc.enabled {
-            if acc.needsRelogin || acc.isExhausted || (acc.tokenExpiringSoon && !acc.hasRefreshToken) {
+            if acc.health == "stale" || acc.health == "cooldown" || acc.needsRelogin || acc.isExhausted || (acc.tokenExpiringSoon && !acc.hasRefreshToken) {
                 n += 1
             }
         }
@@ -402,12 +442,7 @@ final class AppState: ObservableObject {
     }
 
     static func productLabel(_ product: String) -> String {
-        switch product {
-        case "workbuddy": return "WorkBuddy"
-        case "codebuddy": return "WorkBuddy AI"
-        case "qwenwork": return "QwenWork"
-        default: return product
-        }
+        ChannelDefinition.lookup(product)?.title ?? product
     }
 
     // MARK: - Resource Coordinator (SWR + Dedupe + Sequence Guard)
@@ -440,7 +475,7 @@ final class AppState: ObservableObject {
                 guard self.resourceSeq[ResourceKey.status] == seq else { return }
                 self.lastSuccessAt[ResourceKey.status] = Date()
                 if self.status != s { self.status = s }
-                if !self.coreConnected { self.coreConnected = true }
+                if !self.coreConnected { self.coreConnected = true; self.coreDiagnostic = nil }
                 self.markDataArrived()
             } else {
                 guard self.resourceSeq[ResourceKey.status] == seq else { return }
@@ -455,7 +490,7 @@ final class AppState: ObservableObject {
                 guard self.resourceSeq[ResourceKey.accounts] == seq else { return }
                 self.lastSuccessAt[ResourceKey.accounts] = Date()
                 if self.accounts != a.accounts { self.accounts = a.accounts }
-                if !self.coreConnected { self.coreConnected = true }
+                if !self.coreConnected { self.coreConnected = true; self.coreDiagnostic = nil }
                 self.markDataArrived()
             }
         }
@@ -494,6 +529,7 @@ final class AppState: ObservableObject {
     }
 
     func refreshAll(manual: Bool = false) async {
+        if manual && !coreConnected { coreManager.reconnect() }
         for key in [ResourceKey.status, ResourceKey.accounts, ResourceKey.channelModels] { invalidate(key) }
         if manual { isRefreshing = true; usageRevision &+= 1 }
         defer { if manual { isRefreshing = false } }
@@ -624,12 +660,15 @@ final class AppState: ObservableObject {
     }
 
     func syncAccount(_ id: String) async {
-        syncingAccountIds.insert(id)
+        guard syncingAccountIds.insert(id).inserted else { return }
         defer { syncingAccountIds.remove(id) }
         do {
-            let _: SimpleOKResponse = try await ipc.request(method: "POST", path: "/admin/accounts/\(id)/sync")
+            let response: SyncResponse = try await ipc.request(method: "POST", path: "/admin/accounts/\(id)/sync", timeoutSec: 55)
             await refreshAll()
-            flashBanner("已刷新 Token、积分与模型目录", isError: false)
+            let issues = response.account.refreshWarnings
+            if !response.ok { flashBanner("刷新未完成", isError: true) }
+            else if issues.isEmpty { flashBanner("积分与模型目录已更新", isError: false) }
+            else { flashBanner(issues.joined(separator: "、"), isError: true) }
         } catch {
             flashBanner("刷新失败：\(error.localizedDescription)", isError: true)
         }
@@ -754,7 +793,7 @@ final class AppState: ObservableObject {
 
     func updateConfig(port: Int? = nil, desensitize: Bool? = nil, requireApiKey: Bool? = nil,
                       rotateWorkBuddyKey: Bool = false, rotateWorkBuddyAIKey: Bool = false,
-                      rotateQwenworkKey: Bool = false) async {
+                      rotateQwenworkKey: Bool = false, rotateQwenworkIntlKey: Bool = false) async {
         var dict: [String: Any] = [:]
         if let p = port { dict["port"] = p }
         if let d = desensitize { dict["desensitize"] = d }
@@ -762,6 +801,7 @@ final class AppState: ObservableObject {
         if rotateWorkBuddyKey { dict["rotateWorkBuddyKey"] = true }
         if rotateWorkBuddyAIKey { dict["rotateWorkBuddyAiKey"] = true }
         if rotateQwenworkKey { dict["rotateQwenworkKey"] = true }
+        if rotateQwenworkIntlKey { dict["rotateQwenworkIntlKey"] = true }
         guard let body = try? JSONSerialization.data(withJSONObject: dict) else { return }
         await performChange("配置保存", method: "PUT", path: "/admin/config", body: body, success: "配置已保存")
     }

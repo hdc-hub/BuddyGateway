@@ -49,6 +49,7 @@ struct ChannelView: View {
         case "workbuddy": return state.workbuddyAccounts
         case "codebuddy": return state.codebuddyAccounts
         case "qwenwork": return state.qwenworkAccounts
+        case "qwenwork-intl": return state.qwenworkIntlAccounts
         default: return []
         }
     }
@@ -84,6 +85,8 @@ struct ChannelView: View {
             return "腾讯 WorkBuddy AI 通道（默认国际站 · 独立 OAuth 登录，无需运行 CLI）"
         case "qwenwork":
             return "阿里云 千问办公 通道（默认国内站 · 独立 OAuth 登录，无需运行官方客户端）"
+        case "qwenwork-intl":
+            return "阿里云 QwenWork 国际版通道（默认国际站 · 独立 OAuth 登录，无需运行官方客户端）"
         default:
             return ""
         }
@@ -96,6 +99,7 @@ struct ChannelView: View {
         case "workbuddy": return cm.workbuddy
         case "codebuddy": return cm.workbuddyAi
         case "qwenwork": return cm.qwenwork
+        case "qwenwork-intl": return cm.qwenworkIntl
         default: return nil
         }
     }
@@ -204,7 +208,7 @@ struct ChannelView: View {
                             if let id { proxy.scrollTo(id, anchor: .center) }
                         }
                     }
-                    .frame(height: productAccounts.contains(where: { !($0.lastError ?? "").isEmpty }) ? 194 : 176)
+                    .frame(height: productAccounts.contains(where: { !($0.lastError ?? "").isEmpty }) ? 219 : 201)
                 }
 
                 modelsSection
@@ -340,6 +344,8 @@ struct ChannelView: View {
                 let url: String
                 if acc.product == "qwenwork" {
                     url = "https://qwenwork.cn"
+                } else if acc.product == "qwenwork-intl" {
+                    url = "https://qwenwork.ai"
                 } else if acc.site == "domestic" {
                     url = "https://www.codebuddy.cn/profile/plan"
                 } else {
@@ -401,6 +407,9 @@ struct ChannelView: View {
         let isLatest = statsLast(acc.id)
         let position = (schedule.order.firstIndex(of: acc.id) ?? 0) + 1
         let stats = UsageRow.sum(today.filter { $0.product == product && $0.account == acc.id })
+        let total = today.filter { $0.product == product }.reduce(0) { $0 + $1.requests }
+        let share = total > 0 ? String(format: "%.0f%%", Double(stats.requests) * 100 / Double(total)) : "—"
+        let lastCall = stats.last > 0 ? Date(timeIntervalSince1970: Double(stats.last)/1000).formatted(.dateTime.hour().minute().second()) : "—"
         let isSyncing = state.syncingAccountIds.contains(acc.id)
         let hasProblem = acc.enabled && (acc.needsRelogin || acc.isExhausted)
 
@@ -412,6 +421,8 @@ struct ChannelView: View {
             if !acc.enabled { return ("已停用", .neutral) }
             if acc.needsRelogin { return ("需重登", .danger) }
             if acc.isExhausted { return ("已耗尽", .danger) }
+            if acc.health == "cooldown" { return ("冷却中", .warning) }
+            if acc.health == "stale" { return ("待更新", .warning) }
             return ("正常", .success)
         }()
 
@@ -462,6 +473,14 @@ struct ChannelView: View {
                     Text(usageFailed ? "统计暂不可用" : "今日 \(stats.requests) 次  ·  \(usageNumber(stats.tokens)) Token")
                         .font(.system(size: 11)).monospacedDigit().foregroundStyle(BGTheme.textSecondary)
                 }
+
+                HStack {
+                    Text(usageFailed ? "—" : "请求占比 \(share) · 最近 \(lastCall)")
+                    Spacer()
+                    Text(acc.catalogWarning != nil ? (acc.models.isEmpty ? "目录不可用" : "备用或缓存目录") : "模型目录")
+                    if !(acc.credits.lastError ?? "").isEmpty { Text("积分未更新").foregroundStyle(BGTheme.warning) }
+                }.font(.system(size: 11)).foregroundStyle(BGTheme.textSecondary)
+                .help("上次目录更新 " + (acc.modelsUpdatedAt.flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0)/1000).formatted() : nil } ?? "—"))
 
                 // Credits & Progress
                 VStack(alignment: .leading, spacing: 4) {
@@ -624,13 +643,16 @@ struct ChannelView: View {
                     }
                 }
             } else if activeAccount == nil || usableModels.isEmpty {
+                let quotaBlocked = activeAccount.map { acc in acc.enabled && acc.isExhausted && (channelGroup?.unavailableCount ?? 0) > 0 } ?? false
                 BGCard(padding: 12) {
                     BGEmptyState(
-                        icon: "square.stack.3d.up.slash",
-                        title: activeAccount == nil ? "暂无已登录账号" : "暂无可用模型",
+                        icon: quotaBlocked ? "creditcard.trianglebadge.exclamationmark" : "square.stack.3d.up.slash",
+                        title: activeAccount == nil ? "暂无已登录账号" : (quotaBlocked ? "当前账号额度不足" : "暂无可用模型"),
                         message: activeAccount == nil
                             ? "请先点击右上角「添加账号」完成浏览器扫码登录。"
-                            : "请点击账号卡片上的「刷新」，或点击上方「一键探测」检查模型可用性。"
+                            : (quotaBlocked
+                                ? "当前账号剩余积分不足，所有模型已暂时归入下方「不可用模型」。充值/获得积分后点账号卡片「刷新」即可恢复；模型目录已读取成功。"
+                                : "请点击账号卡片上的「刷新」，或点击上方「一键探测」检查模型可用性。")
                     )
                 }
             } else if filteredModels.isEmpty {
@@ -926,7 +948,8 @@ struct ChannelView: View {
                     .foregroundStyle(BGTheme.textSecondary)
                 BGBadge(
                     text: product == "workbuddy" ? "国内站（workbuddy.cn）"
-                        : (product == "qwenwork" ? "国内站（qwenwork.cn）" : "国际站（workbuddy.ai）"),
+                        : (product == "qwenwork" ? "国内站（qwenwork.cn）"
+                            : (product == "qwenwork-intl" ? "国际站（qwenwork.ai）" : "国际站（workbuddy.ai）")),
                     tone: .custom(BGTheme.channelColor(product))
                 )
                 Spacer()

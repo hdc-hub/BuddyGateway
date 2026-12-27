@@ -86,9 +86,10 @@ func (c *Client) Start(ctx context.Context, product, site, label string) (OAuthS
 
 	now := time.Now()
 
-	// QwenWork uses a device authorization flow, not the plugin OAuth.
-	if product == config.ProductQwenWork {
-		flow, authURL, err := qwenStart()
+	// QwenWork (domestic and international) uses a device authorization flow,
+	// not the plugin OAuth.
+	if product == config.ProductQwenWork || product == config.ProductQwenWorkIntl {
+		flow, authURL, err := qwenStart(qwenSiteFor(product))
 		if err != nil {
 			return OAuthSession{}, err
 		}
@@ -148,7 +149,7 @@ func (c *Client) Poll(ctx context.Context, sessionID string) (PollResult, OAuthS
 
 	// QwenWork device flow: poll the token endpoint with the PKCE verifier.
 	if sess.qwenFlow != nil {
-		payload, err := c.qwenPoll(ctx, *sess.qwenFlow)
+		payload, err := c.qwenPoll(ctx, *sess.qwenFlow, qwenSiteFor(sess.Product))
 		if err != nil {
 			return PollResult{Status: "pending", Message: "network retry: " + err.Error()}, sess, nil
 		}
@@ -159,7 +160,7 @@ func (c *Client) Poll(ctx context.Context, sessionID string) (PollResult, OAuthS
 		if tok == nil || tok.BearerToken == "" {
 			return PollResult{Status: "pending", Message: "waiting for browser login"}, sess, nil
 		}
-		acc := qwenAccountFromToken(tok, sess.qwenFlow.machineID, sess.Label)
+		acc := qwenAccountFromToken(tok, sess.qwenFlow.machineID, sess.Label, qwenSiteFor(sess.Product), sess.Product)
 		c.mu.Lock()
 		delete(c.sessions, sessionID)
 		c.mu.Unlock()
@@ -203,7 +204,7 @@ func (c *Client) Refresh(ctx context.Context, acc config.Account) (*TokenData, e
 	if refreshToken == "" {
 		return nil, fmt.Errorf("account %s has no refresh token", acc.ID)
 	}
-	if config.NormalizeProduct(acc.Product) == config.ProductQwenWork {
+	if p := config.NormalizeProduct(acc.Product); p == config.ProductQwenWork || p == config.ProductQwenWorkIntl {
 		return c.qwenRefresh(ctx, acc)
 	}
 	baseURL := PortalBaseURL(acc.Site)

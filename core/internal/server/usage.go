@@ -11,7 +11,6 @@ static int bindText(sqlite3_stmt *s, int i, const char *v) {
 import "C"
 
 import (
-	"buddy-gateway/internal/config"
 	"errors"
 	"fmt"
 	"net/http"
@@ -24,7 +23,9 @@ import (
 	"time"
 	"unsafe"
 
+	"buddy-gateway/internal/config"
 	"buddy-gateway/internal/protocol"
+	"buddy-gateway/internal/upstream"
 )
 
 // Only accounting fields enter this database. One INSERT triggers the rollup in
@@ -152,6 +153,16 @@ func (l *LogRing) OpenUsage(path string) error {
 		C.sqlite3_close(u.db)
 		return err
 	}
+	if err := u.exec(`
+CREATE TABLE IF NOT EXISTS openings(day TEXT,account TEXT,remaining REAL,PRIMARY KEY(day,account));
+CREATE TABLE IF NOT EXISTS dispatch(day TEXT,hour INTEGER,product TEXT,model TEXT,account TEXT,attempts INTEGER,switches INTEGER,tracked INTEGER,PRIMARY KEY(day,hour,product,model,account));
+CREATE TRIGGER IF NOT EXISTS dispatch_insert AFTER INSERT ON calls WHEN NEW.attempts>0 BEGIN
+ INSERT INTO dispatch VALUES(NEW.day,NEW.hour,NEW.product,NEW.model,NEW.account,NEW.attempts,NEW.switchReason!='',1)
+ ON CONFLICT(day,hour,product,model,account) DO UPDATE SET attempts=attempts+excluded.attempts,switches=switches+excluded.switches,tracked=tracked+1;
+END;`); err != nil {
+		C.sqlite3_close(u.db)
+		return err
+	}
 	if err := u.migrateMetrics(); err != nil {
 		C.sqlite3_close(u.db)
 		return err
@@ -222,6 +233,12 @@ func (u *UsageDB) ensureCallsColumns() error {
 		{"stream", "INTEGER DEFAULT 0"},
 		{"error", "TEXT DEFAULT ''"},
 		{"known", "INTEGER DEFAULT 0"},
+		{"initial", "TEXT DEFAULT ''"},
+		{"attempts", "INTEGER DEFAULT 0"},
+		{"switchReason", "TEXT DEFAULT ''"},
+		{"retryReason", "TEXT DEFAULT ''"},
+		{"rounds", "INTEGER DEFAULT 0"},
+		{"errorKind", "TEXT DEFAULT ''"},
 	}
 	for _, col := range additions {
 		if existing[col.name] {
@@ -264,12 +281,12 @@ func (u *UsageDB) flush(now time.Time) error {
 			u.historyKey = ""
 		}
 		if err := u.run(
-			`INSERT INTO calls(ts,day,hour,product,model,account,label,status,input,output,cached,first,latency,protocol,method,path,stream,error,known)
-			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			`INSERT INTO calls(ts,day,hour,product,model,account,label,status,input,output,cached,first,latency,protocol,method,path,stream,error,known,initial,attempts,switchReason,retryReason,rounds,errorKind)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			nil,
 			e.Timestamp, t.Format(time.DateOnly), t.Hour(), e.Product, e.Model, e.AccountID, e.AccountLabel, e.Status,
 			e.PromptTokens, e.OutputTokens, e.CachedTokens, e.FirstTokenMs, e.LatencyMs,
-			e.Protocol, e.Method, e.Path, boolToInt(e.Stream), safeDiagnostic(e.Error, e.Status), boolToInt(e.UsageKnown),
+			e.Protocol, e.Method, e.Path, boolToInt(e.Stream), safeDiagnostic(e.Error, e.Status), boolToInt(e.UsageKnown), e.Initial, e.Attempts, e.SwitchReason, e.RetryReason, e.Rounds, e.ErrorKind,
 		); err != nil {
 			return err
 		}
@@ -308,6 +325,10 @@ func period(now time.Time, span string) (string, string, bool) {
 }
 
 type usageRow struct {
+	Attempts int64 `json:"attempts"`
+	Switches int64 `json:"switches"`
+	Tracked  int64 `json:"tracked"`
+
 	Canceled int64  `json:"canceled"`
 	Limited  int64  `json:"limited"`
 	Missing  int64  `json:"missing"`
@@ -327,6 +348,13 @@ type usageRow struct {
 	Latency  int64  `json:"latency"`
 }
 type callDetail struct {
+	Initial      string `json:"initial"`
+	Attempts     int64  `json:"attempts"`
+	SwitchReason string `json:"switchReason"`
+	RetryReason  string `json:"retryReason"`
+	Rounds       int64  `json:"rounds"`
+	ErrorKind    string `json:"errorKind"`
+
 	Known     bool   `json:"known"`
 	ID        int64  `json:"id"`
 	Timestamp int64  `json:"timestamp"`
@@ -375,14 +403,17 @@ func (u *UsageDB) query(span string, now time.Time, before int64, details bool, 
 			"failed":    " AND (status < 200 OR status >= 300) AND status NOT IN (499,429)",
 			"success":   " AND status BETWEEN 200 AND 299",
 			"canceled":  " AND status=499",
-			"limited":   " AND status=429",
+			"limited":   " AND (status=429 OR errorKind='limited')",
+			"switched":  " AND switchReason!=''",
+			"timeout":   " AND errorKind='timeout'",
+			"quota":     " AND errorKind='quota'",
 		}[kind]
-		err := u.run("SELECT id,ts,product,model,account,label,status,input,output,cached,first,latency,coalesce(protocol,''),coalesce(method,''),coalesce(path,''),coalesce(stream,0),coalesce(error,''),known FROM calls WHERE day BETWEEN ? AND ? AND id<?"+filter+" ORDER BY id DESC LIMIT 51", func(s statement) {
+		err := u.run("SELECT id,ts,product,model,account,label,status,input,output,cached,first,latency,coalesce(protocol,''),coalesce(method,''),coalesce(path,''),coalesce(stream,0),coalesce(error,''),known,initial,attempts,switchReason,retryReason,rounds,errorKind FROM calls WHERE day BETWEEN ? AND ? AND id<?"+filter+" ORDER BY id DESC LIMIT 51", func(s statement) {
 			list = append(list, callDetail{
 				ID: s.num(0), Timestamp: s.num(1), Product: s.text(2), Model: s.text(3),
 				Account: s.text(4), Label: s.text(5), Status: s.num(6),
 				Input: s.num(7), Output: s.num(8), Cached: s.num(9), First: s.num(10), Latency: s.num(11),
-				Protocol: s.text(12), Method: s.text(13), Path: s.text(14), Stream: s.num(15) != 0, Error: safeDiagnostic(s.text(16), int(s.num(6))), Known: s.num(17) != 0,
+				Protocol: s.text(12), Method: s.text(13), Path: s.text(14), Stream: s.num(15) != 0, Error: safeDiagnostic(s.text(16), int(s.num(6))), Known: s.num(17) != 0, Initial: s.text(18), Attempts: s.num(19), SwitchReason: s.text(20), RetryReason: s.text(21), Rounds: s.num(22), ErrorKind: s.text(23),
 			})
 		}, start, end, before)
 		return list, err
@@ -408,9 +439,15 @@ func (u *UsageDB) query(span string, now time.Time, before int64, details bool, 
 }
 func (u *UsageDB) aggregate(start, end, slot string) ([]usageRow, error) {
 	rows := []usageRow{}
-	err := u.run("SELECT "+slot+` AS bucket,product,model,account,max(label),sum(requests),sum(success),sum(input),sum(output),sum(cached),sum(first),sum(samples),sum(latency),coalesce(sum(canceled),0),coalesce(sum(limited),0),coalesce(sum(missing),0),coalesce(max(last),0)
- FROM usage u LEFT JOIN metrics USING(day,hour,product,model,account) WHERE u.day BETWEEN ? AND ? GROUP BY bucket,product,model,account ORDER BY bucket`, func(s statement) {
-		rows = append(rows, usageRow{Slot: s.text(0), Product: s.text(1), Model: s.text(2), Account: s.text(3), Label: s.text(4), Requests: s.num(5), Success: s.num(6), Input: s.num(7), Output: s.num(8), Cached: s.num(9), First: s.num(10), Samples: s.num(11), Latency: s.num(12), Canceled: s.num(13), Limited: s.num(14), Missing: s.num(15), Last: s.num(16)})
+	err := u.run("SELECT "+slot+` AS bucket,product,model,account,max(label),sum(requests),sum(success),sum(input),sum(output),sum(cached),sum(first),sum(samples),sum(latency),coalesce(sum(canceled),0),coalesce(sum(limited),0),coalesce(sum(missing),0),coalesce(max(last),0),coalesce(sum(attempts),0),coalesce(sum(switches),0),coalesce(sum(tracked),0)
+ FROM usage u LEFT JOIN dispatch USING(day,hour,product,model,account) LEFT JOIN metrics USING(day,hour,product,model,account) WHERE u.day BETWEEN ? AND ? GROUP BY bucket,product,model,account ORDER BY bucket`, func(s statement) {
+		model := s.text(2)
+		if s.text(1) == config.ProductQwenWork {
+			if canonical := upstream.QwenResolveLegacyAlias(model); canonical != "" {
+				model = canonical
+			}
+		}
+		rows = append(rows, usageRow{Slot: s.text(0), Product: s.text(1), Model: model, Account: s.text(3), Label: s.text(4), Requests: s.num(5), Success: s.num(6), Input: s.num(7), Output: s.num(8), Cached: s.num(9), First: s.num(10), Samples: s.num(11), Latency: s.num(12), Canceled: s.num(13), Limited: s.num(14), Missing: s.num(15), Last: s.num(16), Attempts: s.num(17), Switches: s.num(18), Tracked: s.num(19)})
 	}, start, end)
 	return rows, err
 }
@@ -488,6 +525,10 @@ func (l *LogRing) CaptureBalances(accounts []config.Account) {
 			continue
 		}
 		day := time.UnixMilli(c.UpdatedAt).Format(time.DateOnly)
+		if err := u.run("INSERT OR IGNORE INTO openings VALUES(?,?,?)", nil, day, a.ID, *c.Remaining); err != nil {
+			u.unhealthy.Store(true)
+			return
+		}
 		err := u.run("INSERT INTO balances VALUES(?,?,?,?) ON CONFLICT(day,account) DO UPDATE SET remaining=excluded.remaining,ts=excluded.ts WHERE excluded.ts>ts", nil, day, a.ID, *c.Remaining, c.UpdatedAt)
 		if err != nil {
 			u.unhealthy.Store(true)
@@ -498,9 +539,10 @@ func (l *LogRing) CaptureBalances(accounts []config.Account) {
 }
 
 type balance struct {
-	Day       string  `json:"day"`
-	Account   string  `json:"account"`
-	Remaining float64 `json:"remaining"`
+	Opening   *float64 `json:"opening,omitempty"`
+	Day       string   `json:"day"`
+	Account   string   `json:"account"`
+	Remaining float64  `json:"remaining"`
 }
 
 func (a *AdminServer) balances(w http.ResponseWriter, r *http.Request) {
@@ -513,8 +555,13 @@ func (a *AdminServer) balances(w http.ResponseWriter, r *http.Request) {
 	u := l.usage
 	u.mu.Lock()
 	rows := []balance{}
-	err := u.run("SELECT day,account,remaining FROM balances ORDER BY day DESC", func(s statement) {
-		rows = append(rows, balance{s.text(0), s.text(1), float64(C.sqlite3_column_double(s.p, 2))})
+	err := u.run("SELECT day,account,balances.remaining,openings.remaining FROM balances LEFT JOIN openings USING(day,account) ORDER BY day DESC", func(s statement) {
+		b := balance{Day: s.text(0), Account: s.text(1), Remaining: float64(C.sqlite3_column_double(s.p, 2))}
+		if C.sqlite3_column_type(s.p, 3) != C.SQLITE_NULL {
+			x := float64(C.sqlite3_column_double(s.p, 3))
+			b.Opening = &x
+		}
+		rows = append(rows, b)
 	})
 	u.mu.Unlock()
 	if err != nil {

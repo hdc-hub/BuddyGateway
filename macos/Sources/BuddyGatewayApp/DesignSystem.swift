@@ -53,6 +53,8 @@ enum BGTheme {
             return adaptive(light: hex(0x7C3AED), dark: hex(0xA78BFA))
         case "qwenwork":
             return adaptive(light: hex(0x0D9488), dark: hex(0x2DD4BF))
+        case "qwenwork-intl":
+            return adaptive(light: hex(0xEA580C), dark: hex(0xFB923C))
         default:
             return primary
         }
@@ -63,6 +65,7 @@ enum BGTheme {
         case "workbuddy": return "briefcase.fill"
         case "codebuddy", "workbuddy-ai": return "chevron.left.forwardslash.chevron.right"
         case "qwenwork": return "sparkles"
+        case "qwenwork-intl": return "globe"
         default: return "square.grid.2x2"
         }
     }

@@ -37,10 +37,13 @@ import (
 // ---------------------------------------------------------------------------
 
 const (
-	qwenGateway   = "https://gateway.qwenwork.cn"
-	qwenInferPath = "/algo/api/v2/service/pro/sse/agent_chat_generation"
-	qwenVersion   = "2.1.0"
-	qwenRelease   = "2.1.0-26111315"
+	qwenGateway     = "https://gateway.qwenwork.cn"
+	qwenGatewayIntl = "https://gateway.qwenwork.ai"
+	qwenInferPath   = "/algo/api/v2/service/pro/sse/agent_chat_generation"
+	qwenVersion     = "2.1.0"
+	qwenRelease     = "2.1.0-26111315"
+	qwenVersionIntl = "1.2.1"
+	qwenReleaseIntl = "1.2.1-26092107"
 
 	// Public key extracted from the official client; used to wrap the
 	// per-request AES key that protects the user info blob.
@@ -52,8 +55,39 @@ XcW+ML9FoCI6AOvOzwIDAQAB
 -----END PUBLIC KEY-----`
 
 	// qwenMaxTokens is the hard ceiling the upstream enforces.
-	qwenMaxTokens = 32000
+	qwenMaxTokens = config.QwenMaxOutputTokens
 )
+
+// qwenGatewayOverride / qwenDomesticGatewayOverride, when non-empty, replace
+// the site gateways. Only used by tests to point at an httptest server.
+var (
+	qwenGatewayOverride         string
+	qwenDomesticGatewayOverride string
+)
+
+// qwenGatewayFor returns the upstream gateway for a QwenWork product.
+func qwenGatewayFor(product string) string {
+	if config.NormalizeProduct(product) == config.ProductQwenWorkIntl {
+		if qwenGatewayOverride != "" {
+			return qwenGatewayOverride
+		}
+		return qwenGatewayIntl
+	}
+	if qwenDomesticGatewayOverride != "" {
+		return qwenDomesticGatewayOverride
+	}
+	return qwenGateway
+}
+
+// qwenClientVersions returns the desktop version headers for a QwenWork site.
+// Both sites accept the current QwenWork desktop version (verified against the
+// international gateway with an unsigned/signed anonymous request); the
+// international client uses a different brand version string in some builds,
+// so keep the existing domestic version unless end-to-end tests show it is
+// required.
+func qwenClientVersions(_ string) (version, release string) {
+	return qwenVersion, qwenRelease
+}
 
 var qwenRSAKey *rsa.PublicKey
 
@@ -170,6 +204,16 @@ func qwenAuthHeaders(m *qwenSignMaterial, body, path string, ts int64, requestID
 		"Cosy-Date":     fmt.Sprint(ts),
 		"Cosy-User":     m.uid,
 	}
+}
+
+// qwenAccountModel looks a model up in the account's cached catalog.
+func qwenAccountModel(acc config.Account, model string) (config.ModelInfo, bool) {
+	for _, m := range acc.Models {
+		if strings.EqualFold(m.ID, model) || strings.EqualFold(m.UpstreamID, model) {
+			return m, true
+		}
+	}
+	return config.ModelInfo{}, false
 }
 
 // qwenBuildBody converts a protocol-neutral ChatRequest into the QwenWork wire
@@ -300,14 +344,38 @@ func qwenStreamEnvelope(raw string) (chunk map[string]any, ok, done bool) {
 func (c *Client) qwenChat(ctx context.Context, req ChatRequest, onEvent func(StreamEvent)) (ChatResult, error) {
 	started := time.Now()
 	// req.Model is the public ID; the upstream needs the real tier key.
-	model := qwenResolveTier(req.Model)
+	model := qwenResolveTierForProduct(req.Account.Product, req.Model)
 
 	requestID := config.RandomHex(16)
 	sessionID := config.RandomHex(16)
+	// The upstream `is_reasoning` flag stays driven by the request's
+	// reasoning_effort (same as the domestic path); the catalog's
+	// supportsReasoning only drives the UI capability badge.
 	reasoning := !strings.EqualFold(strings.TrimSpace(req.ReasoningEffort), "none") &&
 		!strings.EqualFold(strings.TrimSpace(req.ReasoningEffort), "off")
+	modelCtx := 0
+	modelVL := true
+	if m, ok := qwenAccountModel(req.Account, model); ok {
+		modelCtx = m.MaxInputTokens
+		modelVL = m.SupportsImages
+		// The international site reports is_reasoning=false for its tiers and
+		// expects thinking to be selected by is_reasoning in model_config; keep
+		// the request-driven value there so explicit reasoning_effort=high still
+		// reaches upstream. Only override when the caller did not ask.
+		if config.NormalizeProduct(req.Account.Product) == config.ProductQwenWork && !m.SupportsReasoning {
+			reasoning = false
+		}
+	}
 
 	body, err := qwenBuildBody(req, model, requestID, sessionID, reasoning)
+	if err == nil {
+		if mc, ok := body["model_config"].(map[string]any); ok {
+			if modelCtx > 0 {
+				mc["max_input_tokens"] = modelCtx
+			}
+			mc["is_vl"] = modelVL
+		}
+	}
 	if err != nil {
 		return ChatResult{}, err
 	}
@@ -323,7 +391,8 @@ func (c *Client) qwenChat(ctx context.Context, req ChatRequest, onEvent func(Str
 	ts := time.Now().Unix()
 	auth := qwenAuthHeaders(mat, string(payload), qwenInferPath, ts, requestID)
 
-	target := qwenGateway + qwenInferPath + "?FetchKeys=llm_model_result&AgentId=agent_common"
+	version, release := qwenClientVersions(req.Account.Product)
+	target := qwenGatewayFor(req.Account.Product) + qwenInferPath + "?FetchKeys=llm_model_result&AgentId=agent_common"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(payload))
 	if err != nil {
 		return ChatResult{}, err
@@ -333,9 +402,9 @@ func (c *Client) qwenChat(ctx context.Context, req ChatRequest, onEvent func(Str
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
-	httpReq.Header.Set("User-Agent", "QwenWork/"+qwenVersion)
-	httpReq.Header.Set("X-QwenWork-Version", qwenVersion)
-	httpReq.Header.Set("X-QwenWork-Release-Version", qwenRelease)
+	httpReq.Header.Set("User-Agent", "QwenWork/"+version)
+	httpReq.Header.Set("X-QwenWork-Version", version)
+	httpReq.Header.Set("X-QwenWork-Release-Version", release)
 	httpReq.Header.Set("X-QwenWork-Channel", "stable")
 	httpReq.Header.Set("X-Model-Key", model)
 	httpReq.Header.Set("X-Model-Source", "system")
@@ -349,6 +418,9 @@ func (c *Client) qwenChat(ctx context.Context, req ChatRequest, onEvent func(Str
 
 	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if req.Trace != nil {
+		req.Trace.Attempts++
+	}
 	resp, err := c.HTTP.Do(httpReq.WithContext(streamCtx))
 	if err != nil {
 		if IsClientCanceled(err) || ctx.Err() != nil {
@@ -400,8 +472,8 @@ func (c *Client) qwenReadStream(body io.Reader, model string, started time.Time,
 		if !ok {
 			continue
 		}
-		if errMsg := qwenChunkError(chunk); errMsg != "" {
-			return res, &UpstreamError{Status: http.StatusBadGateway, Message: errMsg}
+		if problem := qwenStreamError(chunk); problem != nil {
+			return res, problem
 		}
 		if id, ok := chunk["id"].(string); ok && res.ID == "" {
 			res.ID = id
@@ -554,4 +626,48 @@ func qwenChunkError(chunk map[string]any) string {
 		}
 	}
 	return ""
+}
+
+// Preserve explicit rejections in SSE. Unknown failures must not trigger retries.
+func qwenStreamError(chunk map[string]any) *UpstreamError {
+	msg := qwenChunkError(chunk)
+	obj := chunk
+	if nested, ok := chunk["error"].(map[string]any); ok {
+		obj = nested
+	}
+	code := int(asFloat(obj["code"]))
+	if code == 0 {
+		code = int(asFloat(chunk["code"]))
+	}
+	if value, ok := chunk["error"]; ok && value != nil && msg == "" {
+		msg = "upstream stream error"
+	}
+	if msg == "" && code == 0 {
+		return nil
+	}
+	if msg == "" {
+		msg, _ = obj["message"].(string)
+	}
+	if msg == "" {
+		msg = "upstream stream error"
+	}
+	status := http.StatusBadGateway
+	switch code {
+	case 429, 6004:
+		status = 429
+	case 402, 14018:
+		status = 402
+	case 403, 11158:
+		status = 403
+	case 401, 503:
+		status = code
+	default:
+		switch strings.ToLower(fmt.Sprint(obj["code"])) {
+		case "rate_limit_exceeded", "rate_limited":
+			status = 429
+		case "insufficient_quota", "credits_exhausted":
+			status = 402
+		}
+	}
+	return &UpstreamError{Status: status, Code: code, Message: msg}
 }

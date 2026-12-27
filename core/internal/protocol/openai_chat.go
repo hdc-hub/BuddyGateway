@@ -16,7 +16,7 @@ import (
 func (h *Handler) HandleModels(w http.ResponseWriter, r *http.Request) {
 	ch := ChannelFromPath(r.URL.Path)
 	now := time.Now().Unix()
-	var data []map[string]any
+	data := []map[string]any{}
 
 	if ch != "" {
 		grouped := h.Router.ChannelModelsFor(ch)
@@ -147,6 +147,9 @@ func (h *Handler) HandleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		filteredTools = append(filteredTools, t)
 	}
 
+	if enableSearch && rejectQwenMediaSearch(w, r, "web search") {
+		return
+	}
 	sel, err := h.channelSelect(r.Context(), r, req.Model, false)
 	if err != nil {
 		st, code, _ := channelSelectFailure(err)
@@ -188,7 +191,7 @@ func (h *Handler) HandleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 			st := httpStatusFromError(err)
 			recordLog(h.Logs, LogEntry{
 				Protocol: "openai-chat", Method: r.Method, Path: r.URL.Path,
-				Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
+				Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID, DispatchTrace: *upReq.Trace, ErrorKind: errorKind(err),
 				FirstTokenMs: res.FirstTokenMs, PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens, CachedTokens: res.Usage.CachedTokens, UsageKnown: res.Usage.Reported,
 				Status: st, Stream: false, LatencyMs: time.Since(started).Milliseconds(), Error: err.Error(),
 			})
@@ -221,7 +224,7 @@ func (h *Handler) HandleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		}
 		recordLog(h.Logs, LogEntry{
 			Protocol: "openai-chat", Method: r.Method, Path: r.URL.Path,
-			Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
+			Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID, DispatchTrace: *upReq.Trace, ErrorKind: errorKind(err),
 			Status: http.StatusOK, Stream: false,
 			FirstTokenMs: res.FirstTokenMs, LatencyMs: time.Since(started).Milliseconds(),
 			PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens, CachedTokens: res.Usage.CachedTokens, UsageKnown: res.Usage.Reported,
@@ -326,7 +329,7 @@ func (h *Handler) HandleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 		st := httpStatusFromError(err)
 		recordLog(h.Logs, LogEntry{
 			Protocol: "openai-chat", Method: r.Method, Path: r.URL.Path,
-			Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
+			Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID, DispatchTrace: *upReq.Trace, ErrorKind: errorKind(err),
 			FirstTokenMs: res.FirstTokenMs, PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens, CachedTokens: res.Usage.CachedTokens, UsageKnown: res.Usage.Reported,
 			Status: st, Stream: true, LatencyMs: time.Since(started).Milliseconds(), Error: err.Error(),
 		})
@@ -351,7 +354,7 @@ func (h *Handler) HandleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	}
 	recordLog(h.Logs, LogEntry{
 		Protocol: "openai-chat", Method: r.Method, Path: r.URL.Path,
-		Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID,
+		Model: responseModel, Product: sel.Product, AccountLabel: upReq.Account.Label, AccountID: upReq.Account.ID, DispatchTrace: *upReq.Trace, ErrorKind: errorKind(err),
 		Status: http.StatusOK, Stream: true,
 		FirstTokenMs: res.FirstTokenMs, LatencyMs: time.Since(started).Milliseconds(),
 		PromptTokens: res.Usage.PromptTokens, OutputTokens: res.Usage.CompletionTokens, CachedTokens: res.Usage.CachedTokens, UsageKnown: res.Usage.Reported,

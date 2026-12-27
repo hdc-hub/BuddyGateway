@@ -1,7 +1,7 @@
 import SwiftUI
 import Charts
 
-let usageProducts = ["workbuddy", "codebuddy", "qwenwork"]
+
 
 func usageNumber(_ n: Int) -> String {
     if n >= 1_000_000 { return String(format: "%.2fM", Double(n) / 1_000_000) }
@@ -12,6 +12,7 @@ func usageNumber(_ n: Int) -> String {
 struct UsageRow: Decodable {
     var slot = "", product = "", model = "", account = "", label = ""
     var requests = 0, success = 0, input = 0, output = 0, cached = 0
+    var attempts = 0, switches = 0, tracked = 0
     var first = 0, samples = 0, latency = 0
     var canceled = 0, limited = 0, missing = 0, last = 0
     var cacheRate: String { input > 0 ? String(format: "%.1f%%", Double(cached) * 100 / Double(input)) : "—" }
@@ -27,6 +28,9 @@ struct UsageRow: Decodable {
     static func sum(_ rows: [Self]) -> Self {
         rows.reduce(into: Self()) { a, r in
             a.requests += r.requests
+            a.attempts += r.attempts
+            a.switches += r.switches
+            a.tracked += r.tracked
             a.success += r.success
             a.input += r.input
             a.output += r.output
@@ -122,6 +126,9 @@ struct UsageDashboard: View {
                 metric("请求成功率", t.percent, "服务成功率 \(t.serviceRate)")
                     .help("服务成功率排除客户端取消和中断（499），限流仍计入分母")
             }
+            Text(t.tracked > 0 ? "已追踪对话请求 \(t.tracked) 次   ·   上游推理 \(t.attempts) 次   ·   切换账号 \(t.switches) 次" : "上游推理次数 —   ·   账号切换 —")
+                .font(.caption).foregroundStyle(BGTheme.textSecondary)
+                .help("上游次数包括重试和多轮工具调用。旧记录和媒体请求不参与该项统计。")
             HStack(spacing: 12) {
                 Text("失败 \(t.requests - t.success - t.canceled - t.limited)   ·   取消 \(t.canceled)   ·   限流 \(t.limited)")
                 if t.missing > 0 { Text("用量未返回 \(t.missing) 次").foregroundStyle(BGTheme.warning) }

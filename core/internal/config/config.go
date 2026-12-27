@@ -26,17 +26,23 @@ const (
 
 	ProductWorkBuddy = "workbuddy"
 	ProductCodeBuddy = "codebuddy"
-	// ProductQwenWork is Alibaba QwenWork (千问办公). It uses a completely
-	// different upstream: Cosy signed requests, double-wrapped SSE and a device
-	// authorization flow instead of browser OAuth.
-	ProductQwenWork = "qwenwork"
+	// ProductQwenWork is Alibaba QwenWork (千问办公), the domestic site
+	// (qwenwork.cn). It uses a completely different upstream: Cosy signed
+	// requests, double-wrapped SSE and a device authorization flow instead of
+	// browser OAuth.
+	ProductQwenWork     = "qwenwork"
+	QwenMaxOutputTokens = 32000
+	// ProductQwenWorkIntl is the international QwenWork site (qwenwork.ai).
+	// It shares the QwenWork protocol family but has its own gateway, OAuth
+	// client identity, refresh parameters and tier catalog.
+	ProductQwenWorkIntl = "qwenwork-intl"
 
 	SiteDomestic = "domestic"
 	SiteGlobal   = "global"
 )
 
 // AllProducts lists every channel the gateway can serve, in display order.
-var AllProducts = []string{ProductWorkBuddy, ProductCodeBuddy, ProductQwenWork}
+var AllProducts = []string{ProductWorkBuddy, ProductCodeBuddy, ProductQwenWork, ProductQwenWorkIntl}
 
 func NormalizeProduct(p string) string {
 	switch strings.ToLower(strings.TrimSpace(p)) {
@@ -44,6 +50,8 @@ func NormalizeProduct(p string) string {
 		return ProductWorkBuddy
 	case "qwenwork", "qw":
 		return ProductQwenWork
+	case "qwenwork-intl", "qwenwork_intl", "qwi", "qwenwork-ai":
+		return ProductQwenWorkIntl
 	default:
 		return ProductCodeBuddy
 	}
@@ -52,7 +60,8 @@ func NormalizeProduct(p string) string {
 // IsKnownProduct reports whether p maps to a supported channel.
 func IsKnownProduct(p string) bool {
 	switch strings.ToLower(strings.TrimSpace(p)) {
-	case "workbuddy", "wb", "codebuddy", "cb", "workbuddy-ai", "workbuddy_ai", "qwenwork", "qw":
+	case "workbuddy", "wb", "codebuddy", "cb", "workbuddy-ai", "workbuddy_ai", "qwenwork", "qw",
+		"qwenwork-intl", "qwenwork_intl", "qwi", "qwenwork-ai":
 		return true
 	default:
 		return false
@@ -66,6 +75,8 @@ func ProductLabel(product string) string {
 		return "WorkBuddy"
 	case ProductQwenWork:
 		return "QwenWork"
+	case ProductQwenWorkIntl:
+		return "QwenWork 国际"
 	default:
 		return "WorkBuddy AI"
 	}
@@ -85,10 +96,10 @@ func NormalizeSite(s string) string {
 func DefaultSiteForProduct(product string) string {
 	switch NormalizeProduct(product) {
 	case ProductWorkBuddy, ProductQwenWork:
-		// Both the WorkBuddy and QwenWork channels are bound to the domestic
-		// service; only CodeBuddy (WorkBuddy AI) uses the international one.
+		// WorkBuddy and QwenWork (domestic) are bound to the domestic service.
 		return SiteDomestic
 	default:
+		// CodeBuddy (WorkBuddy AI) and QwenWork Intl use the international one.
 		return SiteGlobal
 	}
 }
@@ -115,17 +126,18 @@ func DefaultDataDir() string {
 // Config is persisted in <DataDir>/config.json (0600).
 // Each channel owns an independent API key; the unified /v1 entry has been retired.
 type Config struct {
-	Schedules         map[string]Schedule `json:"schedules,omitempty"`
-	Host              string              `json:"host"`
-	Port              int                 `json:"port"`
-	APIKey            string              `json:"apiKey,omitempty"` // legacy unified key (unused, kept for config compatibility)
-	WorkBuddyAPIKey   string              `json:"workbuddyApiKey"`
-	WorkBuddyAIAPIKey string              `json:"workbuddyAiApiKey"`
-	QwenWorkAPIKey    string              `json:"qwenworkApiKey,omitempty"`
-	RequireAPIKey     bool                `json:"requireApiKey"`
-	Desensitize       bool                `json:"desensitize"`
-	RouteOverrides    map[string]string   `json:"routeOverrides"` // kept for per-channel account overrides
-	DefaultImageMode  string              `json:"defaultImageModel,omitempty"`
+	Schedules          map[string]Schedule `json:"schedules,omitempty"`
+	Host               string              `json:"host"`
+	Port               int                 `json:"port"`
+	APIKey             string              `json:"apiKey,omitempty"` // legacy unified key (unused, kept for config compatibility)
+	WorkBuddyAPIKey    string              `json:"workbuddyApiKey"`
+	WorkBuddyAIAPIKey  string              `json:"workbuddyAiApiKey"`
+	QwenWorkAPIKey     string              `json:"qwenworkApiKey,omitempty"`
+	QwenWorkIntlAPIKey string              `json:"qwenworkIntlApiKey,omitempty"`
+	RequireAPIKey      bool                `json:"requireApiKey"`
+	Desensitize        bool                `json:"desensitize"`
+	RouteOverrides     map[string]string   `json:"routeOverrides"` // kept for per-channel account overrides
+	DefaultImageMode   string              `json:"defaultImageModel,omitempty"`
 }
 
 func NewChannelAPIKey(prefix string) string {
@@ -134,14 +146,15 @@ func NewChannelAPIKey(prefix string) string {
 
 func DefaultConfig() Config {
 	return Config{
-		Host:              DefaultHost,
-		Port:              DefaultPort,
-		WorkBuddyAPIKey:   NewChannelAPIKey("wb"),
-		WorkBuddyAIAPIKey: NewChannelAPIKey("ai"),
-		QwenWorkAPIKey:    NewChannelAPIKey("qw"),
-		RequireAPIKey:     true,
-		Desensitize:       true,
-		RouteOverrides:    map[string]string{},
+		Host:               DefaultHost,
+		Port:               DefaultPort,
+		WorkBuddyAPIKey:    NewChannelAPIKey("wb"),
+		WorkBuddyAIAPIKey:  NewChannelAPIKey("ai"),
+		QwenWorkAPIKey:     NewChannelAPIKey("qw"),
+		QwenWorkIntlAPIKey: NewChannelAPIKey("qwi"),
+		RequireAPIKey:      true,
+		Desensitize:        true,
+		RouteOverrides:     map[string]string{},
 	}
 }
 
@@ -152,6 +165,8 @@ func (c Config) KeyForProduct(product string) string {
 		return c.WorkBuddyAPIKey
 	case ProductQwenWork:
 		return c.QwenWorkAPIKey
+	case ProductQwenWorkIntl:
+		return c.QwenWorkIntlAPIKey
 	default:
 		return c.WorkBuddyAIAPIKey
 	}
@@ -219,6 +234,8 @@ type CreditsSnapshot struct {
 
 // Account represents one OAuth-authenticated WorkBuddy or CodeBuddy account.
 type Account struct {
+	CatalogWarning  string           `json:"catalogWarning,omitempty"`
+	LoginGeneration uint64           `json:"loginGeneration,omitempty"`
 	ID              string           `json:"id"`
 	Label           string           `json:"label"`
 	Product         string           `json:"product"` // "workbuddy" | "codebuddy"
@@ -246,6 +263,8 @@ type Account struct {
 
 // PublicAccount is a sanitized view for Admin UI (strips secret tokens).
 type PublicAccount struct {
+	CatalogWarning  string          `json:"catalogWarning,omitempty"`
+	Health          string          `json:"health"`
 	ID              string          `json:"id"`
 	Label           string          `json:"label"`
 	Product         string          `json:"product"`
@@ -293,12 +312,13 @@ func (a Account) Public() PublicAccount {
 		Credits:         a.Credits,
 		Models:          models,
 		ModelsUpdatedAt: a.ModelsUpdatedAt,
-		ModelsSource:    a.ModelsSource,
+		ModelsSource:    a.ModelsSource, CatalogWarning: a.CatalogWarning, Health: a.Health(time.Now().UnixMilli()),
 	}
 }
 
 // Store manages thread-safe atomic persistence for config.json and accounts.json.
 type Store struct {
+	revision     uint64
 	mu           sync.RWMutex
 	dir          string
 	configPath   string
@@ -342,7 +362,15 @@ func (s *Store) load() error {
 		if err := json.Unmarshal(raw, &cfg); err != nil {
 			return fmt.Errorf("parse %s: %w", s.configPath, err)
 		}
+		var rawKeys map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &rawKeys)
+		_, hasIntlKey := rawKeys["qwenworkIntlApiKey"]
 		upgraded := false
+		for _, k := range []string{"workbuddyApiKey", "workbuddyAiApiKey", "qwenworkApiKey", "qwenworkIntlApiKey"} {
+			if _, ok := rawKeys[k]; !ok {
+				upgraded = true
+			}
+		}
 		if cfg.Host == "" {
 			cfg.Host = DefaultHost
 			upgraded = true
@@ -363,6 +391,10 @@ func (s *Store) load() error {
 			cfg.QwenWorkAPIKey = NewChannelAPIKey("qw")
 			upgraded = true
 		}
+		if !hasIntlKey || strings.TrimSpace(cfg.QwenWorkIntlAPIKey) == "" {
+			cfg.QwenWorkIntlAPIKey = NewChannelAPIKey("qwi")
+			upgraded = true
+		}
 		if cfg.RouteOverrides == nil {
 			cfg.RouteOverrides = map[string]string{}
 			upgraded = true
@@ -370,7 +402,9 @@ func (s *Store) load() error {
 		s.cfg = cfg
 		if upgraded {
 			// Persist missing keys/defaults after a schema upgrade.
-			_ = atomicWriteJSON(s.configPath, s.cfg)
+			if err := atomicWriteJSON(s.configPath, s.cfg); err != nil {
+				return fmt.Errorf("save upgraded configuration: %w", err)
+			}
 		}
 	} else if os.IsNotExist(err) {
 		s.cfg = DefaultConfig()
@@ -390,6 +424,16 @@ func (s *Store) load() error {
 		for i := range list {
 			list[i].Product = NormalizeProduct(list[i].Product)
 			list[i].Site = NormalizeSite(list[i].Site)
+			if list[i].Product == ProductQwenWork || list[i].Product == ProductQwenWorkIntl {
+				for j, m := range list[i].Models {
+					if m.MaxOutputTokens <= 0 || m.MaxOutputTokens > QwenMaxOutputTokens {
+						list[i].Models[j].MaxOutputTokens = QwenMaxOutputTokens
+					}
+				}
+				if strings.HasSuffix(list[i].ModelsSource, "_tiers") {
+					list[i].CatalogWarning = "使用备用目录"
+				}
+			}
 			if list[i].ModelCooldowns == nil {
 				list[i].ModelCooldowns = map[string]int64{}
 			}
@@ -450,6 +494,7 @@ func (s *Store) editStatuses(update func(map[string]map[string]ModelStatus)) err
 		return err
 	}
 	s.modelStatus = next
+	s.revision++
 	return nil
 }
 
@@ -581,10 +626,20 @@ func (s *Store) SaveLogin(acc Account, keepLabel bool) (saved Account, created b
 			(acc.UserID != "" && s.accounts[i].Product == acc.Product && s.accounts[i].Site == acc.Site && s.accounts[i].UserID == acc.UserID) {
 			acc.ID = s.accounts[i].ID
 			acc.CreatedAt = s.accounts[i].CreatedAt
+			old := s.accounts[i]
+			acc.Enabled = old.Enabled
+			acc.LoginGeneration = old.LoginGeneration + 1
+			if acc.Credits.Remaining == nil && !acc.Credits.Unlimited {
+				acc.Credits = old.Credits
+				acc.Credits.LastError = ""
+			}
+			acc.ModelCooldowns = maps.Clone(old.ModelCooldowns)
+			acc.CooldownUntil = old.CooldownUntil
 			if len(acc.Models) == 0 && len(s.accounts[i].Models) > 0 {
 				acc.Models = s.accounts[i].Models
 				acc.ModelsUpdatedAt = s.accounts[i].ModelsUpdatedAt
 				acc.ModelsSource = s.accounts[i].ModelsSource
+				acc.CatalogWarning = old.CatalogWarning
 			}
 			if keepLabel && s.accounts[i].Label != "" {
 				acc.Label = s.accounts[i].Label
@@ -601,6 +656,7 @@ func (s *Store) SaveLogin(acc Account, keepLabel bool) (saved Account, created b
 		return Account{}, false, err
 	}
 	s.accounts = next
+	s.revision++
 	return cloneAccount(acc), !replaced, nil
 }
 
@@ -621,6 +677,7 @@ func (s *Store) UpdateAccount(id string, fn func(*Account)) (Account, bool, erro
 				s.accounts[i] = previous
 				return Account{}, true, err
 			}
+			s.revision++
 			return cloneAccount(next), true, nil
 		}
 	}
@@ -649,6 +706,7 @@ func (s *Store) DeleteAccount(id string) (bool, error) {
 		return false, err
 	}
 	s.accounts = next
+	s.revision++
 	return true, nil
 }
 
