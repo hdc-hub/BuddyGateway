@@ -276,11 +276,16 @@ def test_dryrun_rejects_cache_writes_to_source_tree() -> None:
         # Make stub swift test write into macos/.build inside the source tree.
         stub_bin = tmp / "bin"; stub_bin.mkdir()
         fake_swift = stub_bin / "swift"
+        # Find the real swift binary before prepending stub_bin to PATH.
+        real_swift = sp.check_output(["xcrun", "-f", "swift"], text=True).strip()
         fake_swift.write_text(
             "#!/bin/sh\n"
-            f"mkdir -p '{repo}/macos/.build'\n"
-            f"echo dirty > '{repo}/macos/.build/polluted'\n"
-            "exit 0\n"
+            'if [ "$1" = "test" ]; then\n'
+            f"  mkdir -p '{repo}/macos/.build'\n"
+            f"  echo dirty > '{repo}/macos/.build/polluted'\n"
+            "  exit 0\n"
+            "fi\n"
+            f"exec '{real_swift}' \"$@\"\n"
         )
         fake_swift.chmod(0o755)
         fake_go = stub_bin / "go"
