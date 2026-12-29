@@ -232,7 +232,7 @@ struct MainWindowView: View {
         Button {
             state.selectTab(item)
         } label: {
-            HStack(spacing: 9) {
+            HStack(spacing: 6) {
                 Image(systemName: item.icon)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(isSelected ? accent : BGTheme.textSecondary)
@@ -240,6 +240,7 @@ struct MainWindowView: View {
 
                 if !collapsed {
                     Text(item.rawValue)
+                        .minimumScaleFactor(0.9)
                         .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
                         .foregroundStyle(isSelected ? BGTheme.textPrimary : BGTheme.textSecondary)
                         .lineLimit(1)
@@ -296,7 +297,7 @@ struct MainWindowView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     if let st = state.status {
                         HStack {
-                            Text("\(st.config.host):\(st.config.port)")
+                            Text(verbatim: "\(st.config.host):\(st.config.port)")
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(BGTheme.textSecondary)
                             Spacer()

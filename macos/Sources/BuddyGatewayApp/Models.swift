@@ -221,6 +221,21 @@ struct CreditsSnapshot: Codable, Equatable {
     var updatedAt: Int64?
     var lastError: String?
     var packageCount: Int?
+    var lots: [CreditLot]?
+    var incomplete: Bool?
+
+    var balanceText: String {
+        if unlimited == true { return "无限" }
+        guard let remaining else { return "—" }
+        return CreditLot.amount(remaining)
+    }
+
+    var nextExpiry: CreditLot? {
+        guard incomplete != true, unlimited != true, let lots,
+              var next = lots.first(where: { $0.expiresAt != nil && $0.remaining > 0 }) else { return nil }
+        next.remaining = lots.filter { $0.expiresAt == next.expiresAt }.reduce(0) { $0 + $1.remaining }
+        return next
+    }
 
     var displayText: String {
         if unlimited == true { return "无限" }

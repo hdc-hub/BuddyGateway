@@ -221,15 +221,25 @@ type ModelInfo struct {
 	Category          string         `json:"category,omitempty"` // "chat" | "image" | "video"
 }
 
+// CreditLot contains display data only. Never expose upstream IDs or raw attributes.
+type CreditLot struct {
+	Source    string  `json:"source"`
+	Remaining float64 `json:"remaining"`
+	ExpiresAt int64   `json:"expiresAt,omitempty"`
+	CycleEnd  int64   `json:"cycleEnd,omitempty"`
+}
+
 // CreditsSnapshot stores the latest billing balance for display.
 type CreditsSnapshot struct {
-	Remaining  *float64 `json:"remaining,omitempty"`
-	Total      *float64 `json:"total,omitempty"`
-	Used       *float64 `json:"used,omitempty"`
-	Unlimited  bool     `json:"unlimited,omitempty"`
-	UpdatedAt  int64    `json:"updatedAt,omitempty"`
-	LastError  string   `json:"lastError,omitempty"`
-	PackageNum int      `json:"packageCount,omitempty"`
+	Lots       []CreditLot `json:"lots,omitempty"`
+	Incomplete bool        `json:"incomplete,omitempty"`
+	Remaining  *float64    `json:"remaining,omitempty"`
+	Total      *float64    `json:"total,omitempty"`
+	Used       *float64    `json:"used,omitempty"`
+	Unlimited  bool        `json:"unlimited,omitempty"`
+	UpdatedAt  int64       `json:"updatedAt,omitempty"`
+	LastError  string      `json:"lastError,omitempty"`
+	PackageNum int         `json:"packageCount,omitempty"`
 }
 
 // Account represents one OAuth-authenticated WorkBuddy or CodeBuddy account.

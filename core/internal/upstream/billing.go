@@ -8,6 +8,8 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"sort"
+	"strings"
 	"time"
 
 	"buddy-gateway/internal/auth"
@@ -73,20 +75,28 @@ func (c *Client) FetchCredits(ctx context.Context, acc config.Account) config.Cr
 		return snap
 	}
 
-	items := digSlice(payload, "data", "Response", "Data", "Accounts")
-	if items == nil {
-		items = digSlice(payload, "data", "Accounts")
-	}
-	if items == nil {
-		items = digSlice(payload, "Accounts")
-	}
+	return parseCredits(payload, snap)
+}
 
+func parseCredits(payload map[string]any, snap config.CreditsSnapshot) config.CreditsSnapshot {
+	data, _ := payload["data"].(map[string]any)
+	response, _ := data["Response"].(map[string]any)
+	nested, _ := response["Data"].(map[string]any)
+	var items []any
+	for _, container := range []map[string]any{nested, data, payload} {
+		if items = digSlice(container, "Accounts"); items != nil {
+			count := container["TotalCount"]
+			snap.Incomplete = asFloat(count) > float64(len(items)) || (count == nil && len(items) >= 200)
+			break
+		}
+	}
 	var remaining, total, used float64
 	unlimited := false
 	hasBalance := false
 	for _, rawItem := range items {
 		item, _ := rawItem.(map[string]any)
 		if item == nil {
+			snap.Incomplete = true
 			continue
 		}
 		capType := int(asFloat(firstKey(item, "CapacityType", "capacityType")))
@@ -108,9 +118,15 @@ func (c *Client) FetchCredits(ctx context.Context, acc config.Account) config.Cr
 		if (size != nil && *size == -1) || (left != nil && *left == -1) {
 			unlimited = true
 		}
+		if left == nil {
+			snap.Incomplete = true
+		}
 		if left != nil && *left >= 0 {
 			hasBalance = true
 			remaining += *left
+			if *left > 0 {
+				snap.Lots = append(snap.Lots, creditLot(item, *left, capType))
+			}
 		}
 		if size != nil && *size >= 0 {
 			total += *size
@@ -122,6 +138,10 @@ func (c *Client) FetchCredits(ctx context.Context, acc config.Account) config.Cr
 		}
 	}
 
+	sort.SliceStable(snap.Lots, func(i, j int) bool {
+		a, b := snap.Lots[i].ExpiresAt, snap.Lots[j].ExpiresAt
+		return a > 0 && (b == 0 || a < b)
+	})
 	snap.Unlimited = unlimited
 	snap.PackageNum = len(items)
 	if !unlimited {
@@ -169,4 +189,62 @@ func optFloat(v any) *float64 {
 		return nil
 	}
 	return &f
+}
+
+// DeductionEndTime is an absolute timestamp. A subscription's cycle boundary
+// describes its current allowance, not the end of the subscription.
+func creditLot(item map[string]any, remaining float64, capacityType int) config.CreditLot {
+	lot := config.CreditLot{Remaining: remaining, Source: "来源未知"}
+	name, _ := item["PackageName"].(string)
+	switch strings.TrimSpace(name) {
+	case "Bonus Pack":
+		lot.Source = "赠送包"
+	case "Free Plan Subscription", "Buddy AI个人体验版":
+		lot.Source = "体验版套餐"
+	default:
+		if name != "" && len([]rune(name)) <= 48 && !strings.ContainsAny(name, "\r\n\t") {
+			lot.Source = name
+		}
+	}
+	for _, attr := range digSlice(item, "AccountAttributes") {
+		kv, _ := attr.(map[string]any)
+		if kv["Key"] != "grantSource" {
+			continue
+		}
+		src, _ := kv["Value"].(string)
+		switch {
+		case src == "daily_checkin":
+			lot.Source = "每日签到"
+		case strings.HasPrefix(src, "workbuddy_invite_"):
+			lot.Source = "邀请奖励"
+		}
+	}
+	if capacityType == 1 {
+		lot.ExpiresAt = creditTime(item["DeductionEndTime"])
+		if end := creditTime(item["ExpiredTime"]); end > 0 && (lot.ExpiresAt == 0 || end < lot.ExpiresAt) {
+			lot.ExpiresAt = end
+		}
+	} else {
+		lot.CycleEnd = creditTime(item["CycleEndTime"])
+	}
+	return lot
+}
+
+// Both portals' unzoned cycle times correspond to UTC+8 in the billing response.
+func creditTime(v any) int64 {
+	if s, ok := v.(string); ok {
+		if d, err := time.Parse(time.RFC3339, s); err == nil {
+			v = d.UnixMilli()
+		} else if d, err := time.ParseInLocation("2006-01-02 15:04:05", s, time.FixedZone("UTC+8", 8*3600)); err == nil {
+			v = d.UnixMilli()
+		}
+	}
+	n := int64(asFloat(v))
+	if n >= 946684800 && n < 4102444800 {
+		n *= 1000
+	}
+	if n < 946684800000 || n >= 4102444800000 {
+		return 0
+	}
+	return n
 }

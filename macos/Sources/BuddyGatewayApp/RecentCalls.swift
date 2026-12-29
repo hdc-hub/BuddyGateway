@@ -23,7 +23,7 @@ struct RecentCalls: View {
     let period: String
     @State private var entries: [CallDetail] = []
     @State private var failed = false
-    @State private var expanded = false
+    @State private var loading = true
     @State private var filter = ""
     @State private var cursors: [Int] = []
     @State private var expandedIds: Set<Int> = []
@@ -38,20 +38,18 @@ struct RecentCalls: View {
         BGCard(padding: 14) {
             VStack(spacing: 12) {
                 HStack(spacing: 10) {
-                    Text("调用详情").font(.system(size: 14, weight: .semibold))
-                    Text("保留 90 天 · 点击展开")
+                    Text("保留 90 天 · 点击行查看详情")
                         .font(.system(size: 11.5))
                         .foregroundStyle(BGTheme.textSecondary)
                     Spacer()
                     BGSegmentedControl(options: filterOptions, selection: $filter)
-                    if entries.count > 5 || expanded {
-                        Button(expanded ? "收起" : "查看更多") {
-                            expanded.toggle()
-                            if !expanded { cursors.removeAll() }
-                        }.buttonStyle(.link)
-                    }
                 }
-                if failed {
+                if !loading && (failed || entries.isEmpty) && !cursors.isEmpty {
+                    Button("返回首页") { cursors.removeAll() }.buttonStyle(.link)
+                }
+                if loading {
+                    ProgressView().frame(height: 60)
+                } else if failed {
                     Text("明细读取失败，请刷新重试").foregroundStyle(BGTheme.warning)
                 } else if entries.isEmpty {
                     Text(!filter.isEmpty ? "没有符合条件的调用" : "所选时段暂无调用记录")
@@ -73,13 +71,13 @@ struct RecentCalls: View {
                     .foregroundStyle(BGTheme.textSecondary)
 
                     VStack(spacing: 0) {
-                        ForEach(entries.prefix(expanded ? 50 : 5)) { row in
+                        ForEach(entries.prefix(50)) { row in
                             call(row)
                             Divider().overlay(BGTheme.border)
                         }
                     }
 
-                    if expanded {
+                    if !cursors.isEmpty || entries.count > 50 {
                         HStack {
                             Button("上一页") { _ = cursors.popLast() }.disabled(cursors.isEmpty)
                             Text("第 \(cursors.count + 1) 页")
@@ -94,7 +92,13 @@ struct RecentCalls: View {
             cursors.removeAll()
             expandedIds.removeAll()
         }
-        .task(id: "\(filter)-\(cursors.last ?? 0)-\(cursors.isEmpty ? state.usageKey : "")") {
+        .onChange(of: cursors) { _, _ in
+            entries.removeAll()
+            expandedIds.removeAll()
+            loading = true
+        }
+        .task(id: "\(filter)-\(cursors.last ?? 0)-\(cursors.isEmpty ? state.usageKey : String(state.usageRevision))") {
+            if entries.isEmpty { loading = true }
             do {
                 let failParam = "&filter=\(filter)"
                 let path = "/admin/usage?range=\(period)&details=1&before=\(cursors.last ?? 0)\(failParam)"
@@ -102,7 +106,8 @@ struct RecentCalls: View {
                 guard !Task.isCancelled else { return }
                 entries = data
                 failed = false
-            } catch { if !Task.isCancelled { failed = true } }
+                loading = false
+            } catch { if !Task.isCancelled { failed = true; loading = false } }
         }
     }
 

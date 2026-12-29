@@ -2,25 +2,32 @@
 
 **在 Mac 上用一个本地网关管理 WorkBuddy、WorkBuddy AI、QwenWork 和 QwenWork 国际。** 通过浏览器登录已有账号后，Claude Code、Codex CLI 和其他兼容客户端就能使用对应渠道的模型。每个渠道有独立的地址、API Key 和账号优先级，支持流式对话和本地用量统计。
 
-**v1.2.0** · Apple Silicon（arm64）· macOS 14.0 及以上 · SwiftUI + Go + SQLite · [MIT](LICENSE)
+**v1.3.0** · Apple Silicon（arm64）· macOS 14.0 及以上 · SwiftUI + Go + SQLite · [MIT](LICENSE)
 
 ## 下载与安装
 
+[查看 v1.3.0 发布说明](https://github.com/hdc-hub/BuddyGateway/releases/tag/v1.3.0) · [更新日志](CHANGELOG.md)
+
+第一次安装建议选 DMG。已有便携版请选 ZIP，退出旧版后只替换 `BuddyGateway.app`，保留同级的 `BuddyGatewayData/`。
+
 | 下载项 | 说明 |
 | --- | --- |
-| [DMG 安装包（推荐）](https://github.com/hdc-hub/BuddyGateway/releases/download/v1.2.0/BuddyGateway-v1.2.0-macOS-arm64.dmg) | 标准安装：拖入「应用程序」文件夹，使用当前用户的标准数据目录 |
-| [ZIP 便携版](https://github.com/hdc-hub/BuddyGateway/releases/download/v1.2.0/BuddyGateway-v1.2.0-macOS-arm64.zip) | 解压后把 `BuddyGateway.app` 放在普通可写目录，数据保存在 App 同级 `BuddyGatewayData/` |
-| [SHA256SUMS.txt](https://github.com/hdc-hub/BuddyGateway/releases/download/v1.2.0/SHA256SUMS.txt) | 两个安装包的 SHA-256 校验值 |
+| [DMG 安装包（推荐）](https://github.com/hdc-hub/BuddyGateway/releases/download/v1.3.0/BuddyGateway-v1.3.0-macOS-arm64.dmg) | 标准安装：拖入「应用程序」文件夹，使用当前用户的标准数据目录 |
+| [ZIP 便携版](https://github.com/hdc-hub/BuddyGateway/releases/download/v1.3.0/BuddyGateway-v1.3.0-macOS-arm64.zip) | 解压后把 `BuddyGateway.app` 放在普通可写目录，数据保存在 App 同级 `BuddyGatewayData/` |
+| [SHA256SUMS.txt](https://github.com/hdc-hub/BuddyGateway/releases/download/v1.3.0/SHA256SUMS.txt) | 两个安装包的 SHA-256 校验值 |
 | [历史版本](https://github.com/hdc-hub/BuddyGateway/releases) | 所有 GitHub Releases |
 
-**普通用户只需要下载成品，不需要安装 Go、Xcode 或 Swift。** 系统要求：macOS 14.0 或更高版本，Apple Silicon（arm64）。
+**任选一种安装包即可，无需安装 Go、Xcode 或 Swift。**
 
 ### 首次运行说明
 
-本项目采用 **Ad-hoc 本地签名**，**尚未进行 Apple Developer ID 签名，也未通过 Apple 公证**。首次打开时 macOS 可能提示「无法验证开发者」或要求前往「系统设置 → 隐私与安全性」允许打开。请先确认下载来源，并用 SHA256 核对安装包：
+本项目采用 **Ad-hoc 本地签名**，**尚未进行 Apple Developer ID 签名，也未通过 Apple 公证**。首次打开时 macOS 可能提示「无法验证开发者」或要求前往「系统设置 → 隐私与安全性」允许打开。请先确认下载来源。将所选安装包和校验文件放在同一目录，在该目录运行对应命令核对 SHA-256。
 
 ```bash
-shasum -a 256 -c SHA256SUMS.txt
+# DMG
+grep -F 'BuddyGateway-v1.3.0-macOS-arm64.dmg' SHA256SUMS.txt | shasum -a 256 -c -
+# ZIP
+grep -F 'BuddyGateway-v1.3.0-macOS-arm64.zip' SHA256SUMS.txt | shasum -a 256 -c -
 ```
 
 核对一致后再参考 [Apple 官方：在 Mac 上安全打开应用](https://support.apple.com/zh-cn/102445) 的说明打开。**本项目未通过 Apple 官方认证**，不会要求你关闭系统安全保护，也不需要输入管理员密码安装。
@@ -28,6 +35,12 @@ shasum -a 256 -c SHA256SUMS.txt
 ### 核对安装包内容
 
 DMG 挂载后只有一个 `BuddyGateway.app` 和一个指向 `/Applications` 的 `Applications` 链接（以及 Finder 布局用的隐藏背景图）。ZIP 解压后顶层只有 `BuddyGateway.app`。两个安装包都不包含账号、API Key、配置或调用记录。
+
+## v1.3.0 新功能
+
+- **运行概览** 集中显示今日请求、Token、成功率和各账号的剩余积分。切换到「调用统计」查看趋势和汇总，或在「调用记录」里筛选失败请求。
+- **积分详情** 点击概览中的账号行或渠道卡片上的积分数字，查看 WorkBuddy 国内站和国际站的积分来源、分包余额及到期时间。升级后首次查看可手动刷新账号。
+- **临期提醒** 今天到期的积分用红色标出，未来三天内到期的用橙色。套餐周期单独显示。签到奖励只展示已到账记录，暂不支持在 App 内签到。
 
 ## 功能与四渠道
 
@@ -141,7 +154,7 @@ curl -fsS "$BUDDY_BASE_URL/chat/completions" \
   -d "{\"model\":\"$BUDDY_MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"请只回复 OK\"}]}"
 ```
 
-收到回复后，在 **概览 → 调用详情** 中可以看到实际处理请求的账号、模型、耗时和用量。
+收到回复后，在 **概览 → 调用记录** 中可以看到实际处理请求的账号、模型、耗时和用量。
 
 ### Claude Code
 
@@ -236,11 +249,15 @@ QwenWork（国内）和 QwenWork 国际在账号同步时，都会用 Cosy 签�
 
 ## 用量统计
 
-在 **概览** 选择今日、昨日、近 7 天、近 30 天或累计。趋势图可在 Token 和请求次数之间切换，累计跨度超过 60 天时按周展示，超过 365 天时按月展示。
+**概览 → 运行概览** 显示启用账号数、今日请求、Token、成功率和账号积分。点击账号行或渠道卡片的剩余积分，在「积分明细」和「历史余额」之间切换。升级后如果还看不到明细，可刷新对应账号。
 
-- **今日账号用量** 始终按本机当天显示。点击账号可查看每日首次与最后一次有效余额。净变动为后者减去前者，含充值和其他客户端消费。升级当天从首个可用快照开始，缺失的历史首次余额显示为「—」。
+WorkBuddy 国内站和国际站按有效余额展示积分来源和最近到期时间。同一截止时刻的金额合并提示，明细保留每笔记录。订阅额度的「本周期至」与积分包的到期时间分开显示。来源不明确时显示上游套餐名或「来源未知」，缺失日期显示「未知」。只读取已有奖励，不代领签到积分，也不改变账号调度顺序。
+
+在 **概览 → 调用统计** 或 **概览 → 调用记录** 选择今日、昨日、近 7 天、近 30 天或累计。趋势图可在 Token 和请求次数之间切换，累计跨度超过 60 天时按周展示，超过 365 天时按月展示。
+
+- **账号与积分** 始终按本机当天显示。点击账号选择「历史余额」可查看每日首次与最后一次有效余额。净变动为后者减去前者，含充值和其他客户端消费。升级当天从首个可用快照开始，缺失的历史首次余额显示为「—」。
 - **用量明细** 支持按模型、渠道或账号汇总。可筛选渠道、搜索模型、展开模型查看账号分布，或将筛选后的汇总行导出为 CSV。
-- **调用详情** 可按成功、失败、取消、限流、切换、超时和额度不足筛选。点击单条记录查看协议、请求路径、流式标记、首字耗时和错误摘要。
+- **调用记录** 可按成功、失败、取消、限流、切换、超时和额度不足筛选。点击单条记录查看协议、请求路径、流式标记、首字耗时和错误摘要。
 
 | 指标 | 统计口径 |
 | --- | --- |
@@ -307,7 +324,7 @@ open "$(cat "${TMPDIR:-/tmp}/BuddyGateway.build-$(id -u)/last-build.path")"
 
 - `--build-only` 只执行 Go 内核 + SwiftUI Release 编译、打包、arm64 与签名校验，把 `BuddyGateway.app` 留在 `$BUDDY_BUILD_DIR/BuddyGateway.app`（路径写入 `$BUDDY_BUILD_DIR/last-build.path`），不触碰 `BUDDY_APP_OUT` 指定的运行目录，适合测试和打包。源码指纹只按 Git 跟踪且未被忽略的构建输入计算（`scripts/lib/fingerprint.py`），`__pycache__`、`.DS_Store`、编译缓存不会影响指纹；构建报告记录完整 HEAD、`dirty` 标记与指纹。
 - 不带参数的 `./scripts/build-app.sh` 会构建**同一份**产物并用 `scripts/install-app.py` 替换本机 App。升级前自动做隔离内核冒烟测试；正在运行的旧版会退出并在新版健康检查通过后恢复运行，原本关闭的保持关闭；失败自动恢复旧版，成功后清理临时备份。
-- `scripts/package-release.sh` 从指定/上次构建的已签名 App 生成 DMG、ZIP 和 SHA256SUMS：`BUDDY_APP=/path/to/BuddyGateway.app BUDDY_RELEASE_DIR=~/Downloads/BuddyGateway-Releases/1.2.0 ./scripts/package-release.sh`（默认输出 `~/Downloads/BuddyGateway-Releases/<VERSION>/`）。
+- `scripts/package-release.sh` 从指定/上次构建的已签名 App 生成 DMG、ZIP 和 SHA256SUMS：`BUDDY_APP=/path/to/BuddyGateway.app BUDDY_RELEASE_DIR=~/Downloads/BuddyGateway-Releases/1.3.0 ./scripts/package-release.sh`（默认输出 `~/Downloads/BuddyGateway-Releases/<VERSION>/`）。
 - 目录变量：
 
 | 变量 | 含义 | 默认值 |
@@ -352,6 +369,10 @@ python3 -Bu scripts/release-selftest.py   # 发布自测：指纹稳定性、dry
 ## 更新日志
 
 完整历史见 [CHANGELOG.md](CHANGELOG.md)。
+
+### 1.3.0 摘要
+
+[本版新增功能](#v130-新功能) · [安装包与校验文件](#下载与安装)
 
 ### 1.2.0 摘要
 

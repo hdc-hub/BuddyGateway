@@ -121,54 +121,49 @@ struct OverviewView: View {
         return out
     }
 
+    private enum Page: String, CaseIterable {
+        case home = "运行概览", stats = "调用统计", records = "调用记录"
+    }
+    @State private var page: Page = .home
+    @State private var period = "today"
+    @State private var showAllIssues = false
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                headerSection
-
-                if state.isSlowLoading {
-                    BGSlowLoadHint()
+        VStack(spacing: 0) {
+            HStack(spacing: 16) {
+                Text("网关概览").font(.system(size: 19, weight: .semibold))
+                BGSegmentedControl(options: Page.allCases.map { .init(value: $0, title: $0.rawValue) }, selection: $page)
+                Spacer(minLength: 0)
+                if let st = state.status {
+                    Text("代理地址").font(.system(size: 12)).foregroundStyle(BGTheme.textSecondary)
+                    BGCopyButton(text: "http://\(st.config.host):\(st.config.port)", toast: "已复制本机代理地址")
                 }
-
-                if !state.globalSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    globalSearchSection
-                }
-
-                runtimeStatusCard
-                actionRequiredCard
-                UsageDashboard()
-            }
-            .padding(20)
+            }.padding(.horizontal, 18).padding(.vertical, 14)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if state.isSlowLoading { BGSlowLoadHint() }
+                    if !state.globalSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        globalSearchSection
+                    }
+                    if page == .home {
+                        actionRequiredCard
+                        UsageDashboard(span: "today", overview: true)
+                    } else {
+                        HStack {
+                            Text("时间范围").font(.system(size: 12)).foregroundStyle(BGTheme.textSecondary)
+                            Spacer()
+                            BGSegmentedControl(options: UsageDashboard.periods, selection: $period)
+                        }
+                        if page == .stats {
+                            UsageDashboard(span: period, overview: false)
+                        } else {
+                            RecentCalls(period: period).id(period)
+                        }
+                    }
+                }.padding(.horizontal, 18).padding(.bottom, 16)
+            }.id(page)
         }
         .background(BGTheme.canvas)
-    }
-
-    private var headerSection: some View {
-        HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("网关总览")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(BGTheme.textPrimary)
-                Text("账号健康与本机代理运行状态")
-                    .font(.system(size: 12))
-                    .foregroundStyle(BGTheme.textSecondary)
-            }
-            Spacer()
-            Button {
-                Task { await state.refreshAll(manual: true) }
-            } label: {
-                HStack(spacing: 6) {
-                    if state.isRefreshing {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    Text("刷新状态")
-                }
-            }
-            .buttonStyle(BGButtonStyle(variant: .outline, size: .sm))
-            .disabled(state.isRefreshing)
-        }
     }
 
     @ViewBuilder
@@ -218,172 +213,23 @@ struct OverviewView: View {
     }
 
     @ViewBuilder
-    private var runtimeStatusCard: some View {
-        if state.isInitialLoading && state.status == nil {
-            BGCard(padding: 16) {
-                HStack(spacing: 18) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        BGSkeleton(height: 18)
-                        BGSkeleton(height: 24)
-                        BGSkeleton(height: 12)
-                    }
-                    Divider().frame(height: 58)
-                    VStack(alignment: .leading, spacing: 10) {
-                        BGSkeleton(height: 18)
-                        BGSkeleton(height: 24)
-                        BGSkeleton(height: 12)
-                    }
-                }
-            }
-        } else {
-            BGCard(padding: 16) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .center, spacing: 18) {
-                        accountsSummaryPane
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Divider()
-                            .overlay(BGTheme.border)
-                            .frame(height: 64)
-                        proxySummaryPane
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-
-                    VStack(alignment: .leading, spacing: 14) {
-                        accountsSummaryPane
-                        Divider().overlay(BGTheme.border)
-                        proxySummaryPane
-                    }
-                }
-            }
-        }
-    }
-
-    private var accountsSummaryPane: some View {
-        let enabledCount = state.accounts.filter { $0.enabled }.count
-        let issueCount = state.accounts.filter { $0.enabled && ($0.needsRelogin || $0.isExhausted) }.count
-        let tint = issueCount > 0 ? BGTheme.danger : BGTheme.primary
-        let statusTone: BGBadgeTone = state.accounts.isEmpty ? .neutral : (issueCount > 0 ? .danger : .success)
-        let statusText = state.accounts.isEmpty ? "未登录" : (issueCount > 0 ? "\(issueCount) 个需注意" : "全部正常")
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "person.2.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(tint)
-                    .frame(width: 26, height: 26)
-                    .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                Text("已配置账号")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(BGTheme.textSecondary)
-                BGBadge(text: statusText, tone: statusTone)
-                Spacer()
-            }
-
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text("\(state.accounts.count)")
-                    .font(.system(size: 24, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(BGTheme.textPrimary)
-                Text("已启用 \(enabledCount)")
-                    .font(.system(size: 12))
-                    .foregroundStyle(BGTheme.textSecondary)
-                Spacer(minLength: 6)
-                HStack(spacing: 6) {
-                    channelAccountChip("workbuddy", label: "WB", tab: .workbuddy, accounts: state.workbuddyAccounts)
-                    channelAccountChip("codebuddy", label: "AI", tab: .codebuddy, accounts: state.codebuddyAccounts)
-                    channelAccountChip("qwenwork", label: "QW", tab: .qwenwork, accounts: state.qwenworkAccounts)
-                    channelAccountChip("qwenwork-intl", label: "QWI", tab: .qwenworkIntl, accounts: state.qwenworkIntlAccounts)
-                }
-            }
-        }
-    }
-
-    private func channelAccountChip(_ product: String, label: String, tab: SidebarItem, accounts: [AccountInfo]) -> some View {
-        let enabled = accounts.filter { $0.enabled }.count
-        let color = BGTheme.channelColor(product)
-        return Button {
-            state.selectTab(tab)
-        } label: {
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(color)
-                    .frame(width: 6, height: 6)
-                Text("\(label) \(enabled)/\(accounts.count)")
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(BGTheme.textSecondary)
-            }
-            .padding(.horizontal, 7)
-            .frame(height: 22)
-            .background(BGTheme.surfaceSunken, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(BGTheme.border, lineWidth: 1))
-        }
-        .buttonStyle(.plain)
-        .help("进入 \(AppState.productLabel(product)) 渠道页")
-    }
-
-    private var proxySummaryPane: some View {
-        let running = state.status?.running == true && state.coreConnected
-        let tint = !state.coreConnected ? BGTheme.textTertiary : (running ? BGTheme.success : BGTheme.warning)
-        let badgeTone: BGBadgeTone = !state.coreConnected ? .neutral : (running ? .success : .warning)
-        let badgeText = !state.coreConnected ? "连接中" : (running ? "运行中" : "已停止")
-        let addrText = state.status.map { "\($0.config.host):\($0.config.port)" } ?? "127.0.0.1:8787"
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "network")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(tint)
-                    .frame(width: 26, height: 26)
-                    .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                Text("本机代理")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(BGTheme.textSecondary)
-                BGBadge(text: badgeText, tone: badgeTone)
-                Spacer()
-                Button(running ? "停止" : "启动") {
-                    Task { await state.toggleProxy() }
-                }
-                .buttonStyle(BGButtonStyle(variant: running ? .outline : .primary, size: .xs))
-                .disabled(!state.coreConnected)
-            }
-
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(addrText)
-                    .font(.system(size: 18, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(BGTheme.textPrimary)
-                    .textSelection(.enabled)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                BGCopyButton(text: "http://\(addrText)", toast: "已复制本机代理地址")
-                Spacer(minLength: 6)
-                if let st = state.status {
-                    Text("\(Int(st.memoryMB.rounded())) MB · 运行 \(st.formattedUptime)")
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(BGTheme.textTertiary)
-                        .lineLimit(1)
-                } else {
-                    Text("等待内核启动")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(BGTheme.textTertiary)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
     private var actionRequiredCard: some View {
-        if !actionItems.isEmpty {
-            BGCard(padding: 16, accentBorder: BGTheme.danger.opacity(0.32)) {
+        let issues = actionItems
+        if !issues.isEmpty {
+            BGCard(padding: 10, accentBorder: BGTheme.danger.opacity(0.32)) {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
                         Label("待处理提醒", systemImage: "exclamationmark.triangle.fill")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(BGTheme.danger)
                         Spacer()
-                        BGBadge(text: "\(actionItems.count) 项待处理", tone: .danger)
+                        if issues.count > 1 {
+                            Button(showAllIssues ? "收起" : "查看全部（\(issues.count)）") { showAllIssues.toggle() }
+                                .buttonStyle(.link)
+                        }
                     }
                     VStack(spacing: 8) {
-                        ForEach(actionItems) { item in
+                        ForEach(issues.prefix(showAllIssues ? issues.count : 1)) { item in
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 8) {

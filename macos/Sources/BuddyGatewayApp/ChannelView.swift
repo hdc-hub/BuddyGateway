@@ -13,6 +13,7 @@ struct ChannelView: View {
     @State private var selectedAccountId: String?
     @State private var showProbeConfirm = false
     @State private var accountOnly = false
+    @State private var creditAccount: AccountInfo?
     @State private var removing: AccountInfo?
     @State private var showUnavailable = false
 
@@ -166,7 +167,7 @@ struct ChannelView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 11) {
                 headerBar
 
                 if state.isSlowLoading && productAccounts.isEmpty {
@@ -240,6 +241,7 @@ struct ChannelView: View {
             selectedAccountId = id
             showAddSheet = false
         }
+        .sheet(item: $creditAccount) { CreditDetails(accountID: $0.id) }
         .sheet(isPresented: $showAddSheet, onDismiss: { state.cancelOAuth() }) {
             oauthSheet
         }
@@ -275,14 +277,11 @@ struct ChannelView: View {
                 .frame(width: 36, height: 36)
                 .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(titleText)
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(BGTheme.textPrimary)
-                Text(subtitleText)
-                    .font(.system(size: 12))
-                    .foregroundStyle(BGTheme.textSecondary)
-            }
+            Text(titleText)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(BGTheme.textPrimary)
+                .help(subtitleText)
+            BGBadge(text: "\(productAccounts.count) 个账号", tone: .neutral)
 
             Spacer()
 
@@ -485,14 +484,20 @@ struct ChannelView: View {
                 // Credits & Progress
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text("积分: \(acc.credits.displayText)")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(acc.isExhausted ? BGTheme.danger : BGTheme.textSecondary)
+                        Button {
+                            creditAccount = acc
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("剩余积分").font(.system(size: 11)).foregroundStyle(BGTheme.textSecondary)
+                                Text(acc.credits.balanceText).font(.system(size: 16, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(acc.isExhausted ? BGTheme.danger : BGTheme.primary)
+                                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(BGTheme.textTertiary)
+                            }
+                        }.buttonStyle(.plain).help("查看积分明细和历史余额 · " + acc.credits.displayText)
                         Spacer()
-                        Text("Token: \(acc.tokenExpiryText) · \(acc.models.count) 模型")
-                            .font(.system(size: 11))
-                            .foregroundStyle(BGTheme.textTertiary)
-                    }
+                        Text("登录有效期 \(acc.tokenExpiryText) · \(acc.models.count) 模型")
+                            .font(.system(size: 11)).foregroundStyle(BGTheme.textSecondary)
+                    }.lineLimit(1).minimumScaleFactor(0.85)
 
                     if let ratio = acc.creditRatio {
                         GeometryReader { geo in
@@ -538,14 +543,17 @@ struct ChannelView: View {
                     .buttonStyle(BGButtonStyle(variant: .outline, size: .xs))
                     .disabled(isSyncing)
 
-                    Button {
-                        removing = acc
-                    } label: {
-                        Label("移除", systemImage: "trash")
+                    if let lot = acc.credits.nextExpiry, (acc.credits.lastError ?? "").isEmpty {
+                        ExpiryLabel(lot: lot).font(.system(size: 11)).minimumScaleFactor(0.85)
                     }
-                    .buttonStyle(BGButtonStyle(variant: .danger, size: .xs))
-
-                    Spacer()
+                    Spacer(minLength: 2)
+                    Menu {
+                        Button("积分详情") { creditAccount = acc }
+                        Divider()
+                        Button("移除账号", role: .destructive) { removing = acc }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("更多操作")
 
                     if productAccounts.count > 1 {
                         Text(isSelected ? "当前查看" : "点击查看")
@@ -897,7 +905,7 @@ struct ChannelView: View {
             .frame(width: 100, alignment: .trailing)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+        .padding(.vertical, 7)
     }
 
     private func shortStatusText(_ model: ModelView) -> String {
